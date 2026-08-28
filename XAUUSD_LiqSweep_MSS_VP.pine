@@ -1,0 +1,1910 @@
+// ╔══════════════════════════════════════════════════════════════════════════════╗
+// ║  XAUUSD Liquidity Sweep + MSS + Volume Profile Intraday Trading System     ║
+// ║  Version: 1.0.0  |  Pine Script v6  |  Strategy Mode                       ║
+// ║  Primary: 5M Execution  |  HTF: 15M Context  |  LTF: 1M Refinement (Opt)  ║
+// ╚══════════════════════════════════════════════════════════════════════════════╝
+//@version=6
+strategy(
+     title              = "XAUUSD LiqSweep+MSS+VP System v1.0",
+     shorttitle         = "XAUUSD-LMVP",
+     overlay            = true,
+     pyramiding         = 0,
+     default_qty_type   = strategy.fixed,
+     default_qty_value  = 1,
+     initial_capital    = 100000,
+     currency           = currency.USD,
+     commission_type    = strategy.commission.cash_per_order,
+     commission_value   = 0.5,
+     slippage           = 2,
+     process_orders_on_close = false,
+     calc_on_every_tick = false,
+     max_lines_count    = 500,
+     max_labels_count   = 500,
+     max_boxes_count    = 500,
+     margin_long        = 100,
+     margin_short       = 100
+     )
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 1 — ENUMS
+// ════════════════════════════════════════════════════════════════════════════════
+
+enum Bias
+    BULLISH  = "Bullish"
+    BEARISH  = "Bearish"
+    NEUTRAL  = "Neutral"
+
+enum SetupState
+    IDLE                    = "IDLE"
+    SWEEP_CONFIRMED         = "SWEEP_CONFIRMED"
+    WAITING_FOR_MSS         = "WAITING_MSS"
+    MSS_CONFIRMED           = "MSS_CONFIRMED"
+    DISPLACEMENT_CONFIRMED  = "DISP_CONFIRMED"
+    VP_ACTIVE               = "VP_ACTIVE"
+    WAITING_FOR_RETEST      = "WAIT_RETEST"
+    RETEST_ACTIVE           = "RETEST_ACTIVE"
+    ENTRY_CONFIRMED         = "ENTRY_CONFIRMED"
+    IN_TRADE                = "IN_TRADE"
+    COOLDOWN                = "COOLDOWN"
+
+enum SLModel
+    STRUCTURAL = "Structural"
+    ATR_BASED  = "ATR-Based"
+    SWEEP      = "Sweep-Based"
+    HYBRID     = "Hybrid"
+
+enum TPModel
+    FIXED_RR     = "Fixed R:R"
+    LIQUIDITY    = "Liquidity Target"
+    SESSION_HL   = "Session H/L"
+    VAH_VAL      = "VAH/VAL"
+    HYBRID_TP    = "Hybrid"
+
+enum TradeDir
+    LONG_DIR  = "Long"
+    SHORT_DIR = "Short"
+    NONE_DIR  = "None"
+
+enum ValueLoc
+    ABOVE_VALUE  = "Above Value"
+    AT_VAH       = "At VAH"
+    INSIDE_VALUE = "Inside Value"
+    AT_POC       = "At POC"
+    NEAR_POC     = "Near POC"
+    AT_VAL       = "At VAL"
+    BELOW_VALUE  = "Below Value"
+    UNKNOWN_LOC  = "Unknown"
+
+enum LiqType
+    PDH     = "Prev Day High"
+    PDL     = "Prev Day Low"
+    SESS_H  = "Session High"
+    SESS_L  = "Session Low"
+    SWING_H = "Swing High"
+    SWING_L = "Swing Low"
+    EQ_H    = "Equal Highs"
+    EQ_L    = "Equal Lows"
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 2 — TYPE DEFINITIONS
+// ════════════════════════════════════════════════════════════════════════════════
+
+type LiqLevel
+    float   price     = na
+    LiqType lvlType   = LiqType.PDH
+    bool    isBuySide = true
+    int     barIdx    = na
+    bool    isSwept   = false
+
+type SweepInfo
+    float   sweepPrice      = na
+    float   liqPrice        = na
+    int     sweepBar        = na
+    LiqType source          = LiqType.PDH
+    bool    isBullish       = false
+    float   wickSize        = na
+    float   bodyRatio       = na
+    float   reclaimPrice    = na
+    float   atrNormSize     = na
+    bool    isValid         = false
+
+type MSSInfo
+    float   breakPrice      = na
+    float   brokenLevel     = na
+    int     mssBar          = na
+    bool    isBullish       = false
+    float   distance        = na
+    int     barsFromSweep   = 0
+    bool    closeConfirmed  = false
+
+type DispInfo
+    float   strength    = na
+    float   bodyRatio   = na
+    float   atrMult     = na
+    int     dispBar     = na
+    bool    isValid     = false
+
+type VPData
+    float   poc          = na
+    float   vah          = na
+    float   val_price    = na
+    float   rangeHigh    = na
+    float   rangeLow     = na
+    float   totalVol     = 0.0
+    bool    isReady      = false
+
+type SetupData
+    SetupState  state           = SetupState.IDLE
+    TradeDir    direction       = TradeDir.NONE_DIR
+    SweepInfo   sweep           = na
+    MSSInfo     mss             = na
+    DispInfo    disp            = na
+    VPData      vp              = na
+    float       retestHigh      = na
+    float       retestLow       = na
+    float       entryPrice      = na
+    float       slPrice         = na
+    float       tp1             = na
+    float       tp2             = na
+    float       tp3             = na
+    int         score           = 0
+    int         startBar        = na
+    int         timeout         = 0
+    bool        isActive        = false
+
+type TradeStats
+    int     totalTrades     = 0
+    int     wins            = 0
+    int     losses          = 0
+    float   totalProfit     = 0.0
+    float   totalLoss       = 0.0
+    float   maxDrawdown     = 0.0
+    float   peakEquity      = 0.0
+    int     consecWins      = 0
+    int     consecLosses    = 0
+    int     maxConsecWins   = 0
+    int     maxConsecLosses = 0
+    int     nyTrades        = 0
+    int     nyWins          = 0
+    int     londonTrades    = 0
+    int     londonWins      = 0
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 3 — INPUT CONFIGURATION PANEL
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── General ──────────────────────────────────────────────────────────────────
+string GRP_GEN   = "═══ General ═══"
+string i_htfTF   = input.timeframe("15",  "HTF Context Timeframe",    group = GRP_GEN, tooltip = "Higher timeframe for market context & bias")
+int    i_atrLen  = input.int(14,           "ATR Length",               group = GRP_GEN, minval = 5, maxval = 50)
+bool   i_showTFWarning = input.bool(true,  "Show Timeframe Warning",  group = GRP_GEN)
+
+// ── Session Times ────────────────────────────────────────────────────────────
+string GRP_SESS  = "═══ Session Times ═══"
+string i_nyStart   = input.string("0930", "NY Session Start (HHMM)",  group = GRP_SESS, tooltip = "New York session start in ET")
+string i_nyEnd     = input.string("1600", "NY Session End (HHMM)",    group = GRP_SESS)
+string i_lonStart  = input.string("0300", "London Start (HHMM ET)",   group = GRP_SESS)
+string i_lonEnd    = input.string("1200", "London End (HHMM ET)",     group = GRP_SESS)
+string i_asiaStart = input.string("2000", "Asia Start (HHMM ET)",     group = GRP_SESS)
+string i_asiaEnd   = input.string("0400", "Asia End (HHMM ET)",       group = GRP_SESS)
+string i_tz        = input.string("America/New_York", "Timezone",     group = GRP_SESS, tooltip = "TradingView timezone string")
+bool   i_useNY     = input.bool(true,     "Trade NY Session",         group = GRP_SESS)
+bool   i_useLondon = input.bool(false,    "Trade London Session",     group = GRP_SESS)
+bool   i_useAsia   = input.bool(false,    "Trade Asia Session",       group = GRP_SESS)
+bool   i_sessionClose = input.bool(true,  "Close Positions at Session End", group = GRP_SESS)
+
+// ── 15M Context ──────────────────────────────────────────────────────────────
+string GRP_HTF   = "═══ 15M Context ═══"
+int    i_htfSwingLen  = input.int(5,       "HTF Swing Length",         group = GRP_HTF, minval = 2, maxval = 20, tooltip = "Pivot lookback/lookforward for 15M swings")
+int    i_htfBiasLookback = input.int(4,    "Bias Lookback (# swings)", group = GRP_HTF, minval = 2, maxval = 10, tooltip = "Number of recent swing points to evaluate bias")
+bool   i_requireHTFBias  = input.bool(true,"Require HTF Bias Alignment", group = GRP_HTF)
+
+// ── Liquidity Detection ──────────────────────────────────────────────────────
+string GRP_LIQ   = "═══ Liquidity Detection ═══"
+int    i_liqSwingLen  = input.int(5,       "Liquidity Swing Length",   group = GRP_LIQ, minval = 2, maxval = 20, tooltip = "Swing length for identifying liquidity pools on 5M")
+float  i_eqTolATR     = input.float(0.15,  "Equal H/L Tolerance (×ATR)", group = GRP_LIQ, minval = 0.01, maxval = 1.0, step = 0.01, tooltip = "Two swing points within this ATR multiple are 'equal'")
+int    i_maxLiqLevels  = input.int(20,     "Max Tracked Levels",      group = GRP_LIQ, minval = 5, maxval = 40)
+bool   i_usePDHL       = input.bool(true,  "Track PDH/PDL",           group = GRP_LIQ)
+bool   i_useSessionHL  = input.bool(true,  "Track Session H/L",       group = GRP_LIQ)
+bool   i_useSwingHL    = input.bool(true,  "Track Swing H/L",         group = GRP_LIQ)
+bool   i_useEqualHL    = input.bool(true,  "Track Equal H/L",         group = GRP_LIQ)
+
+// ── Liquidity Sweep ──────────────────────────────────────────────────────────
+string GRP_SWP   = "═══ Liquidity Sweep ═══"
+float  i_minSweepATR  = input.float(0.1,   "Min Sweep Distance (×ATR)", group = GRP_SWP, minval = 0.01, maxval = 2.0, step = 0.05)
+float  i_maxSweepATR  = input.float(3.0,   "Max Sweep Distance (×ATR)", group = GRP_SWP, minval = 0.5,  maxval = 10.0, step = 0.5)
+bool   i_sweepReclaim = input.bool(true,    "Require Price Reclaim",     group = GRP_SWP, tooltip = "Price must close back beyond the liquidity level")
+float  i_minWickRatio = input.float(0.3,    "Min Wick Ratio",           group = GRP_SWP, minval = 0.1, maxval = 0.9, step = 0.05, tooltip = "Minimum wick-to-range ratio for sweep candle")
+
+// ── Market Structure Shift ───────────────────────────────────────────────────
+string GRP_MSS   = "═══ Market Structure Shift ═══"
+int    i_mssSwingLen   = input.int(3,       "MSS Swing Length",         group = GRP_MSS, minval = 1, maxval = 10, tooltip = "Swing detection length on execution TF for MSS")
+float  i_mssMinBreak   = input.float(0.2,   "Min Break Distance (×ATR)", group = GRP_MSS, minval = 0.01, maxval = 2.0, step = 0.05)
+bool   i_mssCloseConf  = input.bool(true,   "Require Close Confirmation", group = GRP_MSS, tooltip = "MSS requires candle CLOSE beyond swing level")
+int    i_mssTimeout    = input.int(15,      "MSS Timeout (bars)",       group = GRP_MSS, minval = 3, maxval = 60, tooltip = "Max bars after sweep to wait for MSS")
+
+// ── Displacement ─────────────────────────────────────────────────────────────
+string GRP_DISP  = "═══ Displacement ═══"
+bool   i_requireDisp   = input.bool(true,   "Require Displacement",     group = GRP_DISP)
+float  i_dispBodyATR   = input.float(0.8,   "Body Size (×ATR)",        group = GRP_DISP, minval = 0.1, maxval = 3.0, step = 0.1, tooltip = "MSS candle body must exceed this ATR multiple")
+float  i_dispBodyRatio = input.float(0.55,  "Min Body/Range Ratio",    group = GRP_DISP, minval = 0.3, maxval = 0.95, step = 0.05, tooltip = "MSS candle body must be this fraction of its range")
+
+// ── Volume Profile ───────────────────────────────────────────────────────────
+string GRP_VP    = "═══ Volume Profile ═══"
+bool   i_enableVP      = input.bool(true,   "Enable Volume Profile",    group = GRP_VP)
+int    i_vpBuckets     = input.int(30,      "VP Bucket Count",         group = GRP_VP, minval = 10, maxval = 60, tooltip = "Number of price bins for volume distribution")
+float  i_vpVAPct       = input.float(70.0,  "Value Area (%)",          group = GRP_VP, minval = 50.0, maxval = 90.0, step = 5.0)
+float  i_vpRangeBuf    = input.float(0.5,   "Range Buffer (%)",        group = GRP_VP, minval = 0.1, maxval = 2.0, step = 0.1, tooltip = "Extra range above/below sweep-MSS for VP bucket boundaries")
+float  i_hvnMult       = input.float(1.5,   "HVN Threshold (×avg)",    group = GRP_VP, minval = 1.1, maxval = 3.0, step = 0.1)
+float  i_lvnMult       = input.float(0.5,   "LVN Threshold (×avg)",    group = GRP_VP, minval = 0.1, maxval = 0.9, step = 0.1)
+float  i_pocProxATR    = input.float(0.3,   "POC Proximity (×ATR)",    group = GRP_VP, minval = 0.05, maxval = 1.0, step = 0.05, tooltip = "Price is 'Near POC' within this distance")
+
+// ── Retest ───────────────────────────────────────────────────────────────────
+string GRP_RET   = "═══ Retest ═══"
+int    i_retestTimeout = input.int(30,      "Retest Timeout (bars)",    group = GRP_RET, minval = 5, maxval = 100)
+bool   i_retestPOC     = input.bool(true,   "Retest at POC",           group = GRP_RET)
+bool   i_retestVAL     = input.bool(true,   "Retest at VAL",           group = GRP_RET)
+bool   i_retestVAH     = input.bool(true,   "Retest at VAH",           group = GRP_RET)
+bool   i_retestMSS     = input.bool(true,   "Retest at MSS Level",     group = GRP_RET)
+bool   i_retestHVN     = input.bool(true,   "Retest at HVN",           group = GRP_RET)
+float  i_retestZoneATR = input.float(0.3,   "Retest Zone Width (×ATR)", group = GRP_RET, minval = 0.05, maxval = 1.0, step = 0.05)
+bool   i_reqRejection  = input.bool(true,   "Require Rejection Candle", group = GRP_RET, tooltip = "Require a wick-rejection or engulfing candle at the retest zone")
+
+// ── Entry & Scoring ──────────────────────────────────────────────────────────
+string GRP_ENT   = "═══ Entry & Scoring ═══"
+bool   i_strictMode    = input.bool(false,  "Strict Mode (all mandatory)", group = GRP_ENT, tooltip = "All conditions must pass. Overrides score threshold.")
+int    i_minScore      = input.int(5,       "Min Score Threshold",     group = GRP_ENT, minval = 1, maxval = 10)
+int    i_wBias         = input.int(1,       "Weight: HTF Bias",        group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wSweep        = input.int(1,       "Weight: Liquidity Sweep", group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wMSS          = input.int(1,       "Weight: MSS",             group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wDisp         = input.int(1,       "Weight: Displacement",    group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wVP           = input.int(1,       "Weight: VP Confluence",   group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wRetest       = input.int(1,       "Weight: Retest",          group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wReject       = input.int(1,       "Weight: Rejection",       group = GRP_ENT, minval = 0, maxval = 3)
+int    i_wSession      = input.int(1,       "Weight: Session",         group = GRP_ENT, minval = 0, maxval = 3)
+int    i_setupTimeout  = input.int(40,      "Setup Expiry (bars)",     group = GRP_ENT, minval = 5, maxval = 120)
+
+// ── Stop Loss ────────────────────────────────────────────────────────────────
+string GRP_SL    = "═══ Stop Loss ═══"
+SLModel i_slModel = input.enum(SLModel.HYBRID, "SL Model", group = GRP_SL)
+float  i_slBuffer  = input.float(0.3,      "SL Buffer (×ATR)",        group = GRP_SL, minval = 0.0, maxval = 2.0, step = 0.05)
+float  i_slATRMult = input.float(1.5,      "ATR SL Multiplier",       group = GRP_SL, minval = 0.5, maxval = 5.0, step = 0.1, tooltip = "Used when SL Model = ATR-Based")
+float  i_maxSLATR  = input.float(4.0,      "Max SL Distance (×ATR)",  group = GRP_SL, minval = 1.0, maxval = 10.0, step = 0.5)
+
+// ── Take Profit ──────────────────────────────────────────────────────────────
+string GRP_TP    = "═══ Take Profit ═══"
+TPModel i_tpModel = input.enum(TPModel.FIXED_RR, "TP Model", group = GRP_TP)
+float  i_tp1RR    = input.float(1.5,       "TP1 R:R",                 group = GRP_TP, minval = 0.5, maxval = 5.0, step = 0.1)
+float  i_tp2RR    = input.float(2.5,       "TP2 R:R",                 group = GRP_TP, minval = 1.0, maxval = 8.0, step = 0.1)
+float  i_tp3RR    = input.float(4.0,       "TP3 R:R",                 group = GRP_TP, minval = 1.5, maxval = 15.0, step = 0.5)
+float  i_tp1Pct   = input.float(40.0,      "TP1 Exit (%)",            group = GRP_TP, minval = 10, maxval = 100, step = 5)
+float  i_tp2Pct   = input.float(30.0,      "TP2 Exit (%)",            group = GRP_TP, minval = 0,  maxval = 90,  step = 5)
+float  i_minRR    = input.float(1.2,       "Minimum R:R Filter",      group = GRP_TP, minval = 0.5, maxval = 5.0, step = 0.1)
+
+// ── Risk Management ──────────────────────────────────────────────────────────
+string GRP_RISK  = "═══ Risk Management ═══"
+float  i_riskPct       = input.float(1.0,   "Risk Per Trade (%)",      group = GRP_RISK, minval = 0.1, maxval = 5.0, step = 0.1)
+bool   i_useEquity     = input.bool(true,   "Size from Equity (vs Initial Capital)", group = GRP_RISK)
+float  i_maxDailyLoss  = input.float(3.0,   "Max Daily Loss (%)",     group = GRP_RISK, minval = 0.5, maxval = 10.0, step = 0.5)
+int    i_maxDailyTrades = input.int(3,      "Max Daily Trades",        group = GRP_RISK, minval = 1, maxval = 10)
+int    i_maxConsecLoss  = input.int(3,      "Max Consecutive Losses",  group = GRP_RISK, minval = 1, maxval = 10)
+int    i_maxPositions   = input.int(1,      "Max Simultaneous Positions", group = GRP_RISK, minval = 1, maxval = 3)
+
+// ── Trade Management ─────────────────────────────────────────────────────────
+string GRP_MGMT  = "═══ Trade Management ═══"
+bool   i_enableBE      = input.bool(true,   "Enable Break-Even",       group = GRP_MGMT)
+float  i_beTriggerR    = input.float(1.0,   "BE Trigger (×R)",        group = GRP_MGMT, minval = 0.3, maxval = 3.0, step = 0.1)
+bool   i_enableTrail   = input.bool(true,   "Enable Trailing Stop",    group = GRP_MGMT)
+float  i_trailStartR   = input.float(1.5,   "Trail Start (×R)",       group = GRP_MGMT, minval = 0.5, maxval = 5.0, step = 0.1)
+float  i_trailATR      = input.float(1.0,   "Trail Distance (×ATR)",  group = GRP_MGMT, minval = 0.3, maxval = 3.0, step = 0.1)
+int    i_maxHoldBars   = input.int(60,      "Max Holding Time (bars)", group = GRP_MGMT, minval = 10, maxval = 200)
+int    i_cooldownBars  = input.int(6,       "Cooldown After Trade (bars)", group = GRP_MGMT, minval = 0, maxval = 30)
+
+// ── 1M Refinement ────────────────────────────────────────────────────────────
+string GRP_1M    = "═══ 1M Refinement ═══"
+bool   i_enable1M      = input.bool(false,  "Enable 1M Entry Refinement", group = GRP_1M, tooltip = "Use 1-minute micro-structure for entry timing after valid 5M setup")
+int    i_m1SwingLen    = input.int(3,       "1M Swing Length",          group = GRP_1M, minval = 1, maxval = 10)
+
+// ── Visualization ────────────────────────────────────────────────────────────
+string GRP_VIS   = "═══ Visualization ═══"
+bool   i_showLiqLevels = input.bool(true,   "Show Liquidity Levels",   group = GRP_VIS)
+bool   i_showSweeps    = input.bool(true,   "Show Sweep Markers",      group = GRP_VIS)
+bool   i_showMSS       = input.bool(true,   "Show MSS Markers",        group = GRP_VIS)
+bool   i_showVP        = input.bool(true,   "Show VP Levels",          group = GRP_VIS)
+bool   i_showEntryExit = input.bool(true,   "Show Entry/SL/TP Lines",  group = GRP_VIS)
+bool   i_showSessions  = input.bool(true,   "Show Session Boundaries", group = GRP_VIS)
+bool   i_showDashboard = input.bool(true,   "Show Dashboard",          group = GRP_VIS)
+bool   i_showBias      = input.bool(true,   "Show HTF Bias Label",     group = GRP_VIS)
+bool   i_showState     = input.bool(true,   "Show State Label",        group = GRP_VIS)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+string GRP_ALT   = "═══ Alerts ═══"
+bool   i_alertSweep    = input.bool(true,   "Alert: Liquidity Sweep",  group = GRP_ALT)
+bool   i_alertMSS      = input.bool(true,   "Alert: MSS Detected",    group = GRP_ALT)
+bool   i_alertDisp     = input.bool(true,   "Alert: Displacement",    group = GRP_ALT)
+bool   i_alertRetest   = input.bool(true,   "Alert: Retest Detected", group = GRP_ALT)
+bool   i_alertEntry    = input.bool(true,   "Alert: Entry Signal",    group = GRP_ALT)
+bool   i_alertExit     = input.bool(true,   "Alert: SL/TP Hit",      group = GRP_ALT)
+bool   i_alertInvalid  = input.bool(true,   "Alert: Setup Invalidated", group = GRP_ALT)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 4 — CORE DATA & MTF REQUESTS
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── 5M (Current Chart) ATR ───────────────────────────────────────────────────
+float atr5 = ta.atr(i_atrLen)
+
+// ── 15M HTF Data (non-repainting: close[1] + lookahead_on) ───────────────────
+// Using close[1] with lookahead_on ensures we always get the LAST COMPLETED
+// 15M bar data. This is the standard non-repainting pattern.
+[htf_h, htf_l, htf_c, htf_v, htf_t] = request.security(
+     syminfo.tickerid, i_htfTF,
+     [high[1], low[1], close[1], volume[1], time[1]],
+     lookahead = barmerge.lookahead_on)
+
+[htf_o, htf_atr14] = request.security(
+     syminfo.tickerid, i_htfTF,
+     [open[1], ta.atr(i_atrLen)[1]],
+     lookahead = barmerge.lookahead_on)
+
+// 15M pivots (also using [1] + lookahead_on for confirmed data)
+[htf_pivH, htf_pivL] = request.security(
+     syminfo.tickerid, i_htfTF,
+     [ta.pivothigh(high, i_htfSwingLen, i_htfSwingLen)[1],
+      ta.pivotlow(low, i_htfSwingLen, i_htfSwingLen)[1]],
+     lookahead = barmerge.lookahead_on)
+
+// ── Daily Data for PDH/PDL (prev day high/low) ──────────────────────────────
+[daily_h, daily_l] = request.security(
+     syminfo.tickerid, "D",
+     [high[1], low[1]],
+     lookahead = barmerge.lookahead_on)
+
+// ── 1M Lower Timeframe Data (for VP & optional refinement) ──────────────────
+[ltf_closes, ltf_volumes, ltf_highs, ltf_lows] = request.security_lower_tf(
+     syminfo.tickerid, "1",
+     [close, volume, high, low])
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 5 — UTILITY FUNCTIONS
+// ════════════════════════════════════════════════════════════════════════════════
+
+// Check if float value is valid (not na and positive where expected)
+isValidPrice(float p) => not na(p) and p > 0
+
+// Calculate candle body size
+bodySize(float o, float c) => math.abs(c - o)
+
+// Calculate candle range
+candleRange(float h, float l) => h - l
+
+// Check if candle is bullish
+isBullish(float o, float c) => c > o
+
+// Check if candle is bearish
+isBearish(float o, float c) => c < o
+
+// Wick ratio (lower wick for bullish sweep, upper for bearish)
+lowerWickRatio(float o, float c, float h, float l) =>
+    float rng = candleRange(h, l)
+    rng > 0 ? (math.min(o, c) - l) / rng : 0.0
+
+upperWickRatio(float o, float c, float h, float l) =>
+    float rng = candleRange(h, l)
+    rng > 0 ? (h - math.max(o, c)) / rng : 0.0
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 6 — SESSION MANAGEMENT
+// ════════════════════════════════════════════════════════════════════════════════
+
+// Build session strings for time() function
+string nySessStr    = i_nyStart   + "-" + i_nyEnd
+string lonSessStr   = i_lonStart  + "-" + i_lonEnd
+string asiaSessStr  = i_asiaStart + "-" + i_asiaEnd
+
+// Session active detection — TradingView handles DST automatically via timezone
+bool inNYSession     = not na(time(timeframe.period, nySessStr,   i_tz))
+bool inLondonSession = not na(time(timeframe.period, lonSessStr,  i_tz))
+bool inAsiaSession   = not na(time(timeframe.period, asiaSessStr, i_tz))
+
+// Determine if we're in a tradeable session
+bool inActiveSession = (i_useNY and inNYSession) or (i_useLondon and inLondonSession) or (i_useAsia and inAsiaSession)
+
+// Session change detection
+var bool wasInNY     = false
+var bool wasInLondon = false
+var bool wasInAsia   = false
+
+bool nySessionStart     = inNYSession     and not wasInNY
+bool londonSessionStart = inLondonSession and not wasInLondon
+bool asiaSessionStart   = inAsiaSession   and not wasInAsia
+bool nySessionEnd       = not inNYSession     and wasInNY
+bool londonSessionEnd   = not inLondonSession and wasInLondon
+bool asiaSessionEnd     = not inAsiaSession   and wasInAsia
+bool anySessionEnd      = (i_useNY and nySessionEnd) or (i_useLondon and londonSessionEnd) or (i_useAsia and asiaSessionEnd)
+
+wasInNY     := inNYSession
+wasInLondon := inLondonSession
+wasInAsia   := inAsiaSession
+
+// New trading day detection
+bool isNewDay = ta.change(time("D")) != 0
+
+// ── Session High/Low Tracking ────────────────────────────────────────────────
+var float nyHigh = na
+var float nyLow  = na
+var float londonHigh = na
+var float londonLow  = na
+var float asiaHigh   = na
+var float asiaLow    = na
+
+if nySessionStart
+    nyHigh := high
+    nyLow  := low
+else if inNYSession
+    nyHigh := math.max(nz(nyHigh, high), high)
+    nyLow  := math.min(nz(nyLow, low), low)
+
+if londonSessionStart
+    londonHigh := high
+    londonLow  := low
+else if inLondonSession
+    londonHigh := math.max(nz(londonHigh, high), high)
+    londonLow  := math.min(nz(londonLow, low), low)
+
+if asiaSessionStart
+    asiaHigh := high
+    asiaLow  := low
+else if inAsiaSession
+    asiaHigh := math.max(nz(asiaHigh, high), high)
+    asiaLow  := math.min(nz(asiaLow, low), low)
+
+// Previous session highs/lows (stored when session ends)
+var float prevNYHigh = na
+var float prevNYLow  = na
+var float prevLonHigh = na
+var float prevLonLow  = na
+var float prevAsiaHigh = na
+var float prevAsiaLow  = na
+
+if nySessionEnd
+    prevNYHigh := nyHigh
+    prevNYLow  := nyLow
+if londonSessionEnd
+    prevLonHigh := londonHigh
+    prevLonLow  := londonLow
+if asiaSessionEnd
+    prevAsiaHigh := asiaHigh
+    prevAsiaLow  := asiaLow
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 7 — 15M MARKET CONTEXT ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+// Track the last several 15M swing highs and lows for bias determination
+var array<float> htfSwingHighs = array.new_float(0)
+var array<float> htfSwingLows  = array.new_float(0)
+
+// When a new 15M pivot high is detected (non-na value from request.security)
+if isValidPrice(htf_pivH)
+    // Only add if different from the last recorded swing
+    bool isDuplicate = array.size(htfSwingHighs) > 0 ? array.last(htfSwingHighs) == htf_pivH : false
+    if not isDuplicate
+        array.push(htfSwingHighs, htf_pivH)
+        if array.size(htfSwingHighs) > i_htfBiasLookback * 2
+            array.shift(htfSwingHighs)
+
+if isValidPrice(htf_pivL)
+    bool isDuplicate = array.size(htfSwingLows) > 0 ? array.last(htfSwingLows) == htf_pivL : false
+    if not isDuplicate
+        array.push(htfSwingLows, htf_pivL)
+        if array.size(htfSwingLows) > i_htfBiasLookback * 2
+            array.shift(htfSwingLows)
+
+// ── Deterministic Bias Classification ────────────────────────────────────────
+// Compare the last N swing highs and lows to determine structure
+// HH + HL = Bullish  |  LH + LL = Bearish  |  Mixed = Neutral
+
+var Bias htfBias = Bias.NEUTRAL
+
+int hhCount = 0
+int llCount = 0
+int hlCount = 0
+int lhCount = 0
+
+if array.size(htfSwingHighs) >= 2
+    int maxIdx = math.min(i_htfBiasLookback, array.size(htfSwingHighs) - 1)
+    for i = 1 to maxIdx
+        int idx = array.size(htfSwingHighs) - 1 - i + 1
+        int prevIdx = idx - 1
+        if prevIdx >= 0
+            if array.get(htfSwingHighs, idx) > array.get(htfSwingHighs, prevIdx)
+                hhCount += 1
+            else
+                lhCount += 1
+
+if array.size(htfSwingLows) >= 2
+    int maxIdx = math.min(i_htfBiasLookback, array.size(htfSwingLows) - 1)
+    for i = 1 to maxIdx
+        int idx = array.size(htfSwingLows) - 1 - i + 1
+        int prevIdx = idx - 1
+        if prevIdx >= 0
+            if array.get(htfSwingLows, idx) > array.get(htfSwingLows, prevIdx)
+                hlCount += 1
+            else
+                llCount += 1
+
+// Classify bias
+int bullScore = hhCount + hlCount
+int bearScore = lhCount + llCount
+
+if bullScore > bearScore and bullScore >= 2
+    htfBias := Bias.BULLISH
+else if bearScore > bullScore and bearScore >= 2
+    htfBias := Bias.BEARISH
+else
+    htfBias := Bias.NEUTRAL
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 8 — LIQUIDITY DETECTION ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── 5M Swing Detection for Liquidity ─────────────────────────────────────────
+float liq_pivH = ta.pivothigh(high, i_liqSwingLen, i_liqSwingLen)
+float liq_pivL = ta.pivotlow(low,   i_liqSwingLen, i_liqSwingLen)
+
+// Main liquidity level storage
+var array<LiqLevel> liqLevels = array.new<LiqLevel>(0)
+
+// Helper to add or update a liquidity level
+addLiqLevel(float price, LiqType lt, bool buySide) =>
+    if isValidPrice(price) and isValidPrice(atr5)
+        // Check for duplicates (within tolerance)
+        bool exists = false
+        if array.size(liqLevels) > 0
+            for i = 0 to array.size(liqLevels) - 1
+                LiqLevel existing = array.get(liqLevels, i)
+                if math.abs(existing.price - price) < atr5 * 0.05 and existing.lvlType == lt
+                    exists := true
+                    break
+        if not exists
+            LiqLevel newLevel = LiqLevel.new(price, lt, buySide, bar_index, false)
+            array.push(liqLevels, newLevel)
+            // Enforce max levels (remove oldest)
+            if array.size(liqLevels) > i_maxLiqLevels
+                array.shift(liqLevels)
+
+// ── PDH/PDL ──────────────────────────────────────────────────────────────────
+if i_usePDHL and isValidPrice(daily_h) and isValidPrice(daily_l)
+    if isNewDay
+        addLiqLevel(daily_h, LiqType.PDH, true)   // Buy-side (above price)
+        addLiqLevel(daily_l, LiqType.PDL, false)   // Sell-side (below price)
+
+// ── Session H/L ──────────────────────────────────────────────────────────────
+if i_useSessionHL
+    if nySessionStart and isValidPrice(prevNYHigh) and isValidPrice(prevNYLow)
+        addLiqLevel(prevNYHigh, LiqType.SESS_H, true)
+        addLiqLevel(prevNYLow,  LiqType.SESS_L, false)
+    if londonSessionEnd and isValidPrice(londonHigh) and isValidPrice(londonLow)
+        addLiqLevel(londonHigh, LiqType.SESS_H, true)
+        addLiqLevel(londonLow,  LiqType.SESS_L, false)
+    if asiaSessionEnd and isValidPrice(asiaHigh) and isValidPrice(asiaLow)
+        addLiqLevel(asiaHigh, LiqType.SESS_H, true)
+        addLiqLevel(asiaLow,  LiqType.SESS_L, false)
+
+// ── Swing H/L Liquidity ──────────────────────────────────────────────────────
+if i_useSwingHL
+    if isValidPrice(liq_pivH)
+        addLiqLevel(liq_pivH, LiqType.SWING_H, true)
+    if isValidPrice(liq_pivL)
+        addLiqLevel(liq_pivL, LiqType.SWING_L, false)
+
+// ── Equal Highs/Lows Detection ───────────────────────────────────────────────
+var array<float> recentSwingHighs5 = array.new_float(0)
+var array<float> recentSwingLows5  = array.new_float(0)
+
+if isValidPrice(liq_pivH)
+    array.push(recentSwingHighs5, liq_pivH)
+    if array.size(recentSwingHighs5) > 15
+        array.shift(recentSwingHighs5)
+
+if isValidPrice(liq_pivL)
+    array.push(recentSwingLows5, liq_pivL)
+    if array.size(recentSwingLows5) > 15
+        array.shift(recentSwingLows5)
+
+if i_useEqualHL and isValidPrice(atr5)
+    float eqTol = atr5 * i_eqTolATR
+    // Check for equal highs
+    if isValidPrice(liq_pivH) and array.size(recentSwingHighs5) >= 2
+        for i = 0 to array.size(recentSwingHighs5) - 2
+            float prevSH = array.get(recentSwingHighs5, i)
+            if math.abs(prevSH - liq_pivH) <= eqTol and prevSH != liq_pivH
+                float eqPrice = math.avg(prevSH, liq_pivH)
+                addLiqLevel(eqPrice, LiqType.EQ_H, true)
+                break
+    // Check for equal lows
+    if isValidPrice(liq_pivL) and array.size(recentSwingLows5) >= 2
+        for i = 0 to array.size(recentSwingLows5) - 2
+            float prevSL = array.get(recentSwingLows5, i)
+            if math.abs(prevSL - liq_pivL) <= eqTol and prevSL != liq_pivL
+                float eqPrice = math.avg(prevSL, liq_pivL)
+                addLiqLevel(eqPrice, LiqType.EQ_L, false)
+                break
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 9 — LIQUIDITY SWEEP ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+var SweepInfo currentSweep = SweepInfo.new()
+var bool      newSweepDetected = false
+newSweepDetected := false
+
+// Scan all active liquidity levels for sweeps on current bar
+if isValidPrice(atr5) and array.size(liqLevels) > 0
+    for i = 0 to array.size(liqLevels) - 1
+        LiqLevel lvl = array.get(liqLevels, i)
+        if lvl.isSwept
+            continue
+
+        float sweepDist = na
+        bool  isBullSweep = false
+        bool  valid = false
+        float wickRatio = 0.0
+
+        if lvl.isBuySide
+            // Buy-side liquidity (above price): bearish sweep
+            // Price trades ABOVE the level then closes back below
+            if high > lvl.price
+                sweepDist := high - lvl.price
+                isBullSweep := false
+                if i_sweepReclaim
+                    valid := close < lvl.price  // reclaim below
+                else
+                    valid := true
+                wickRatio := upperWickRatio(open, close, high, low)
+        else
+            // Sell-side liquidity (below price): bullish sweep
+            // Price trades BELOW the level then closes back above
+            if low < lvl.price
+                sweepDist := lvl.price - low
+                isBullSweep := true
+                if i_sweepReclaim
+                    valid := close > lvl.price  // reclaim above
+                else
+                    valid := true
+                wickRatio := lowerWickRatio(open, close, high, low)
+
+        if valid and isValidPrice(sweepDist)
+            float atrNorm = sweepDist / atr5
+            // Validate sweep distance
+            if atrNorm >= i_minSweepATR and atrNorm <= i_maxSweepATR and wickRatio >= i_minWickRatio
+                float rng = candleRange(high, low)
+                float bRatio = rng > 0 ? bodySize(open, close) / rng : 0.0
+
+                currentSweep := SweepInfo.new(
+                     sweepPrice   = isBullSweep ? low : high,
+                     liqPrice     = lvl.price,
+                     sweepBar     = bar_index,
+                     source       = lvl.lvlType,
+                     isBullish    = isBullSweep,
+                     wickSize     = sweepDist,
+                     bodyRatio    = bRatio,
+                     reclaimPrice = close,
+                     atrNormSize  = atrNorm,
+                     isValid      = true)
+
+                newSweepDetected := true
+
+                // Mark level as swept
+                lvl.isSwept := true
+                array.set(liqLevels, i, lvl)
+                break  // One sweep per bar
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 10 — 5M MARKET STRUCTURE SHIFT ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+// 5M swing detection for MSS
+float mss_pivH = ta.pivothigh(high, i_mssSwingLen, i_mssSwingLen)
+float mss_pivL = ta.pivotlow(low,   i_mssSwingLen, i_mssSwingLen)
+
+// Track recent 5M swing levels
+var float lastSwingHigh5 = na
+var float lastSwingLow5  = na
+var int   lastSHBar      = na
+var int   lastSLBar      = na
+
+if isValidPrice(mss_pivH)
+    lastSwingHigh5 := mss_pivH
+    lastSHBar      := bar_index - i_mssSwingLen
+if isValidPrice(mss_pivL)
+    lastSwingLow5 := mss_pivL
+    lastSLBar     := bar_index - i_mssSwingLen
+
+// MSS detection
+var MSSInfo currentMSS = MSSInfo.new()
+var bool    newMSSDetected = false
+newMSSDetected := false
+
+// Only look for MSS when we have an active sweep
+var bool   waitingForMSS = false
+var int    sweepBarForMSS = 0
+var bool   mssSweepBullish = false
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 11 — DISPLACEMENT ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+var DispInfo currentDisp = DispInfo.new()
+var bool     newDispDetected = false
+newDispDetected := false
+
+// Displacement is checked when MSS is detected (on the MSS candle)
+checkDisplacement(bool bullish) =>
+    float body = bodySize(open, close)
+    float rng  = candleRange(high, low)
+    float bRatio = rng > 0 ? body / rng : 0.0
+    float atrM   = isValidPrice(atr5) and atr5 > 0 ? body / atr5 : 0.0
+    bool  dirOk  = bullish ? isBullish(open, close) : isBearish(open, close)
+    bool  valid  = dirOk and bRatio >= i_dispBodyRatio and atrM >= i_dispBodyATR
+    DispInfo.new(
+         strength  = atrM,
+         bodyRatio = bRatio,
+         atrMult   = atrM,
+         dispBar   = bar_index,
+         isValid   = valid)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 12 — VOLUME PROFILE ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+var array<float> vpBuckets = array.new_float(i_vpBuckets, 0.0)
+var VPData vpData = VPData.new()
+var bool   vpNeedsInit = false
+var float  vpBucketSize = 0.0
+
+// Initialize VP range when entering VP_ACTIVE state
+initVP(float priceA, float priceB) =>
+    float hi = math.max(priceA, priceB)
+    float lo = math.min(priceA, priceB)
+    float rangeSize = hi - lo
+    float buf = rangeSize * i_vpRangeBuf
+    float rHi = hi + buf
+    float rLo = lo - buf
+    if rHi - rLo > 0
+        vpData.rangeHigh := rHi
+        vpData.rangeLow  := rLo
+        vpData.totalVol  := 0.0
+        vpData.isReady   := false
+        array.fill(vpBuckets, 0.0)
+        vpBucketSize := (rHi - rLo) / i_vpBuckets
+    vpBucketSize
+
+// Add volume data to VP buckets for current bar
+updateVP() =>
+    if vpData.rangeHigh > vpData.rangeLow and vpBucketSize > 0
+        // Use 1M LTF data if available for better resolution
+        if array.size(ltf_closes) > 0 and array.size(ltf_volumes) > 0
+            for i = 0 to array.size(ltf_closes) - 1
+                float prc = array.get(ltf_closes, i)
+                float vol = array.get(ltf_volumes, i)
+                if isValidPrice(prc) and isValidPrice(vol) and vol > 0
+                    int bucket = int(math.floor((prc - vpData.rangeLow) / vpBucketSize))
+                    bucket := math.max(0, math.min(bucket, i_vpBuckets - 1))
+                    array.set(vpBuckets, bucket, array.get(vpBuckets, bucket) + vol)
+                    vpData.totalVol += vol
+        else
+            // Fallback: distribute bar volume across its range
+            float barLo = math.max(low, vpData.rangeLow)
+            float barHi = math.min(high, vpData.rangeHigh)
+            int lowBucket  = math.max(0, int(math.floor((barLo - vpData.rangeLow) / vpBucketSize)))
+            int highBucket = math.min(i_vpBuckets - 1, int(math.floor((barHi - vpData.rangeLow) / vpBucketSize)))
+            int numBuckets = highBucket - lowBucket + 1
+            if numBuckets > 0
+                float volPer = volume / numBuckets
+                for b = lowBucket to highBucket
+                    array.set(vpBuckets, b, array.get(vpBuckets, b) + volPer)
+                vpData.totalVol += volume
+    true
+
+// Calculate POC, VAH, VAL from bucket data
+calcVPLevels() =>
+    if vpData.totalVol > 0 and vpBucketSize > 0
+        // Find POC (highest volume bucket)
+        int pocBucket = 0
+        float maxVol = 0.0
+        for i = 0 to i_vpBuckets - 1
+            float bv = array.get(vpBuckets, i)
+            if bv > maxVol
+                maxVol := bv
+                pocBucket := i
+
+        vpData.poc := vpData.rangeLow + (pocBucket + 0.5) * vpBucketSize
+
+        // Calculate Value Area (expand from POC until VA% reached)
+        float vaTarget = vpData.totalVol * i_vpVAPct / 100.0
+        float vaAccum  = array.get(vpBuckets, pocBucket)
+        int   vaLow    = pocBucket
+        int   vaHigh   = pocBucket
+
+        int safetyCount = 0
+        while vaAccum < vaTarget and safetyCount < i_vpBuckets
+            safetyCount += 1
+            float belowVol = vaLow > 0 ? array.get(vpBuckets, vaLow - 1) : 0.0
+            float aboveVol = vaHigh < i_vpBuckets - 1 ? array.get(vpBuckets, vaHigh + 1) : 0.0
+            if belowVol <= 0 and aboveVol <= 0
+                break
+            if belowVol >= aboveVol and vaLow > 0
+                vaLow    -= 1
+                vaAccum  += belowVol
+            else if vaHigh < i_vpBuckets - 1
+                vaHigh   += 1
+                vaAccum  += aboveVol
+            else
+                break
+
+        vpData.vah       := vpData.rangeLow + (vaHigh + 1) * vpBucketSize
+        vpData.val_price := vpData.rangeLow + vaLow * vpBucketSize
+        vpData.isReady   := true
+    true
+
+// ── Value Location Classification ────────────────────────────────────────────
+classifyValueLocation(float price) =>
+    ValueLoc result = ValueLoc.UNKNOWN_LOC
+    if vpData.isReady and isValidPrice(vpData.poc) and isValidPrice(vpData.vah) and isValidPrice(vpData.val_price) and isValidPrice(atr5)
+        float pocProx = atr5 * i_pocProxATR
+        if math.abs(price - vpData.poc) <= pocProx
+            result := ValueLoc.NEAR_POC
+        else if math.abs(price - vpData.vah) <= pocProx
+            result := ValueLoc.AT_VAH
+        else if math.abs(price - vpData.val_price) <= pocProx
+            result := ValueLoc.AT_VAL
+        else if price > vpData.vah
+            result := ValueLoc.ABOVE_VALUE
+        else if price < vpData.val_price
+            result := ValueLoc.BELOW_VALUE
+        else
+            result := ValueLoc.INSIDE_VALUE
+    result
+
+// ── HVN/LVN Detection ───────────────────────────────────────────────────────
+var array<float> hvnPrices = array.new_float(0)
+var array<float> lvnPrices = array.new_float(0)
+
+calcHVN_LVN() =>
+    array.clear(hvnPrices)
+    array.clear(lvnPrices)
+    if vpData.totalVol > 0 and vpBucketSize > 0
+        float avgVol = vpData.totalVol / i_vpBuckets
+        float hvnThresh = avgVol * i_hvnMult
+        float lvnThresh = avgVol * i_lvnMult
+        // Find POC bucket to exclude
+        int pocB = isValidPrice(vpData.poc) ? int(math.floor((vpData.poc - vpData.rangeLow) / vpBucketSize)) : -1
+        for i = 0 to i_vpBuckets - 1
+            float bv = array.get(vpBuckets, i)
+            float bp = vpData.rangeLow + (i + 0.5) * vpBucketSize
+            if bv >= hvnThresh and i != pocB
+                if array.size(hvnPrices) < 5
+                    array.push(hvnPrices, bp)
+            else if bv > 0 and bv <= lvnThresh
+                if array.size(lvnPrices) < 5
+                    array.push(lvnPrices, bp)
+    true
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 13 — RETEST ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+var bool retestDetected = false
+retestDetected := false
+var float retestZoneHi = na
+var float retestZoneLo = na
+
+// Build retest zones based on current setup
+buildRetestZones(bool bullish) =>
+    float zoneW = isValidPrice(atr5) ? atr5 * i_retestZoneATR : 1.0
+    float bestZone = na
+    float bestZoneHi = na
+    float bestZoneLo = na
+
+    // Priority: POC > HVN > VAL/VAH > MSS level
+    if i_retestPOC and vpData.isReady and isValidPrice(vpData.poc)
+        bestZone := vpData.poc
+
+    if na(bestZone)
+        if i_retestHVN and array.size(hvnPrices) > 0
+            // Pick the HVN closest to current price for retest
+            float closest = array.get(hvnPrices, 0)
+            float minDist = math.abs(close - closest)
+            if array.size(hvnPrices) > 1
+                for i = 1 to array.size(hvnPrices) - 1
+                    float hp = array.get(hvnPrices, i)
+                    float d = math.abs(close - hp)
+                    if d < minDist
+                        minDist := d
+                        closest := hp
+            bestZone := closest
+
+    if na(bestZone)
+        if bullish and i_retestVAL and isValidPrice(vpData.val_price)
+            bestZone := vpData.val_price
+        else if not bullish and i_retestVAH and isValidPrice(vpData.vah)
+            bestZone := vpData.vah
+
+    if na(bestZone) and i_retestMSS and isValidPrice(currentMSS.brokenLevel)
+        bestZone := currentMSS.brokenLevel
+
+    // Fallback: use MSS breakPrice if nothing else
+    if na(bestZone) and isValidPrice(currentMSS.breakPrice)
+        bestZone := currentMSS.breakPrice
+
+    if isValidPrice(bestZone)
+        bestZoneHi := bestZone + zoneW
+        bestZoneLo := bestZone - zoneW
+
+    [bestZone, bestZoneHi, bestZoneLo]
+
+// Check for rejection candle at retest zone
+checkRejection(bool bullish) =>
+    bool rejected = false
+    if bullish
+        // Bullish rejection: wick into zone from above, close above zone
+        rejected := low <= retestZoneHi and close > retestZoneLo and isBullish(open, close)
+        if not rejected
+            // Hammer-like candle at zone
+            rejected := low <= retestZoneHi and lowerWickRatio(open, close, high, low) >= 0.4 and close > retestZoneLo
+    else
+        // Bearish rejection: wick into zone from below, close below zone
+        rejected := high >= retestZoneLo and close < retestZoneHi and isBearish(open, close)
+        if not rejected
+            rejected := high >= retestZoneLo and upperWickRatio(open, close, high, low) >= 0.4 and close < retestZoneHi
+    rejected
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 14 — ENTRY SCORING SYSTEM
+// ════════════════════════════════════════════════════════════════════════════════
+
+calcScore(bool bullish) =>
+    int s = 0
+    // 1. HTF Bias alignment
+    if (bullish and htfBias == Bias.BULLISH) or (not bullish and htfBias == Bias.BEARISH)
+        s += i_wBias
+    // 2. Valid sweep
+    if currentSweep.isValid
+        s += i_wSweep
+    // 3. Valid MSS
+    if currentMSS.closeConfirmed or not i_mssCloseConf
+        s += i_wMSS
+    // 4. Displacement
+    if currentDisp.isValid or not i_requireDisp
+        s += i_wDisp
+    // 5. VP confluence
+    if vpData.isReady
+        ValueLoc loc = classifyValueLocation(close)
+        if bullish and (loc == ValueLoc.NEAR_POC or loc == ValueLoc.AT_VAL or loc == ValueLoc.BELOW_VALUE or loc == ValueLoc.INSIDE_VALUE)
+            s += i_wVP
+        else if not bullish and (loc == ValueLoc.NEAR_POC or loc == ValueLoc.AT_VAH or loc == ValueLoc.ABOVE_VALUE or loc == ValueLoc.INSIDE_VALUE)
+            s += i_wVP
+    else if not i_enableVP
+        s += i_wVP  // VP disabled, give the point
+    // 6. Retest
+    if retestDetected
+        s += i_wRetest
+    // 7. Rejection
+    if checkRejection(bullish) or not i_reqRejection
+        s += i_wReject
+    // 8. Session
+    if inActiveSession
+        s += i_wSession
+    s
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 15 — 1M OPTIONAL REFINEMENT
+// ════════════════════════════════════════════════════════════════════════════════
+
+// 1M refinement: only used after a valid 5M setup exists
+// Checks for micro-sweep + micro-MSS within the 1M data arrays
+check1MRefinement(bool bullish) =>
+    bool confirmed = false
+    if not i_enable1M
+        confirmed := true  // Skip 1M, auto-confirm
+    else if array.size(ltf_closes) >= 3 and array.size(ltf_lows) >= 3 and array.size(ltf_highs) >= 3
+        int sz = array.size(ltf_closes)
+        if bullish
+            // Look for 1M micro sell-side sweep then recovery
+            float minLow = array.get(ltf_lows, 0)
+            int   minIdx = 0
+            for i = 1 to sz - 1
+                if array.get(ltf_lows, i) < minLow
+                    minLow := array.get(ltf_lows, i)
+                    minIdx := i
+            // Micro MSS: after the low, a subsequent 1M bar makes a higher high
+            if minIdx < sz - 1
+                float highAfterLow = array.get(ltf_highs, minIdx + 1)
+                float prevHigh = array.get(ltf_highs, minIdx)
+                if highAfterLow > prevHigh
+                    confirmed := true
+        else
+            // Look for 1M micro buy-side sweep then drop
+            float maxHigh = array.get(ltf_highs, 0)
+            int   maxIdx = 0
+            for i = 1 to sz - 1
+                if array.get(ltf_highs, i) > maxHigh
+                    maxHigh := array.get(ltf_highs, i)
+                    maxIdx  := i
+            if maxIdx < sz - 1
+                float lowAfterHigh = array.get(ltf_lows, maxIdx + 1)
+                float prevLow = array.get(ltf_lows, maxIdx)
+                if lowAfterHigh < prevLow
+                    confirmed := true
+    else
+        confirmed := true  // Not enough 1M data, pass through
+    confirmed
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 16 — NO-TRADE FILTERS
+// ════════════════════════════════════════════════════════════════════════════════
+
+// Daily risk tracking
+var int   dailyTradeCount   = 0
+var float dailyPnL          = 0.0
+var int   currentConsecLoss = 0
+var float lastEquity        = 0.0
+
+if isNewDay
+    dailyTradeCount   := 0
+    dailyPnL          := 0.0
+
+// Track closed trades for P&L
+float equityChange = strategy.equity - nz(lastEquity, strategy.equity)
+if strategy.closedtrades > 0
+    float lastTradeProfit = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    if ta.change(strategy.closedtrades) > 0
+        dailyPnL += lastTradeProfit
+        if lastTradeProfit < 0
+            currentConsecLoss += 1
+        else
+            currentConsecLoss := 0
+lastEquity := strategy.equity
+
+// No-trade filter checks
+float capitalBase = i_useEquity ? strategy.equity : strategy.initial_capital
+bool  dailyLossOk  = math.abs(dailyPnL) < capitalBase * i_maxDailyLoss / 100.0
+bool  dailyCountOk = dailyTradeCount < i_maxDailyTrades
+bool  consecOk     = currentConsecLoss < i_maxConsecLoss
+bool  positionOk   = strategy.opentrades < i_maxPositions
+
+bool  noTradeFiltersPass = dailyLossOk and dailyCountOk and consecOk and positionOk and inActiveSession
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 17 — STATE MACHINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+var SetupState currentState     = SetupState.IDLE
+var TradeDir   setupDirection   = TradeDir.NONE_DIR
+var int        stateStartBar    = 0
+var int        cooldownEnd      = 0
+
+// State transition tracking for alerts
+SetupState prevState = currentState
+
+// ── IDLE → detect sweep ──────────────────────────────────────────────────────
+if currentState == SetupState.IDLE
+    if newSweepDetected and currentSweep.isValid and noTradeFiltersPass
+        currentState    := SetupState.SWEEP_CONFIRMED
+        setupDirection  := currentSweep.isBullish ? TradeDir.LONG_DIR : TradeDir.SHORT_DIR
+        stateStartBar   := bar_index
+        waitingForMSS   := true
+        sweepBarForMSS  := bar_index
+        mssSweepBullish := currentSweep.isBullish
+
+// ── SWEEP_CONFIRMED → wait for MSS ──────────────────────────────────────────
+else if currentState == SetupState.SWEEP_CONFIRMED
+    currentState := SetupState.WAITING_FOR_MSS
+
+// ── WAITING_FOR_MSS → detect MSS ────────────────────────────────────────────
+if currentState == SetupState.WAITING_FOR_MSS
+    // Timeout check
+    if bar_index - sweepBarForMSS > i_mssTimeout
+        currentState   := SetupState.IDLE
+        waitingForMSS  := false
+        setupDirection := TradeDir.NONE_DIR
+    else
+        // Check for MSS
+        bool mssOccurred = false
+        if mssSweepBullish and isValidPrice(lastSwingHigh5)
+            // Bullish MSS: close above recent swing high
+            if i_mssCloseConf
+                mssOccurred := close > lastSwingHigh5
+            else
+                mssOccurred := high > lastSwingHigh5
+            if mssOccurred
+                float breakDist = close - lastSwingHigh5
+                if isValidPrice(atr5) and atr5 > 0 and breakDist / atr5 >= i_mssMinBreak
+                    currentMSS := MSSInfo.new(
+                         breakPrice    = close,
+                         brokenLevel   = lastSwingHigh5,
+                         mssBar        = bar_index,
+                         isBullish     = true,
+                         distance      = breakDist,
+                         barsFromSweep = bar_index - sweepBarForMSS,
+                         closeConfirmed = i_mssCloseConf)
+                    newMSSDetected  := true
+                    waitingForMSS   := false
+                else
+                    mssOccurred := false
+
+        else if not mssSweepBullish and isValidPrice(lastSwingLow5)
+            if i_mssCloseConf
+                mssOccurred := close < lastSwingLow5
+            else
+                mssOccurred := low < lastSwingLow5
+            if mssOccurred
+                float breakDist = lastSwingLow5 - close
+                if isValidPrice(atr5) and atr5 > 0 and breakDist / atr5 >= i_mssMinBreak
+                    currentMSS := MSSInfo.new(
+                         breakPrice    = close,
+                         brokenLevel   = lastSwingLow5,
+                         mssBar        = bar_index,
+                         isBullish     = false,
+                         distance      = breakDist,
+                         barsFromSweep = bar_index - sweepBarForMSS,
+                         closeConfirmed = i_mssCloseConf)
+                    newMSSDetected  := true
+                    waitingForMSS   := false
+                else
+                    mssOccurred := false
+
+        if mssOccurred
+            currentState := SetupState.MSS_CONFIRMED
+
+// ── MSS_CONFIRMED → check displacement ──────────────────────────────────────
+if currentState == SetupState.MSS_CONFIRMED
+    if i_requireDisp
+        currentDisp := checkDisplacement(setupDirection == TradeDir.LONG_DIR)
+        newDispDetected := currentDisp.isValid
+        if currentDisp.isValid
+            currentState := SetupState.DISPLACEMENT_CONFIRMED
+        else
+            // Displacement failed — invalidate setup
+            currentState   := SetupState.IDLE
+            setupDirection := TradeDir.NONE_DIR
+    else
+        currentDisp     := DispInfo.new(isValid = true)
+        newDispDetected := true
+        currentState    := SetupState.DISPLACEMENT_CONFIRMED
+
+// ── DISPLACEMENT_CONFIRMED → init VP ─────────────────────────────────────────
+if currentState == SetupState.DISPLACEMENT_CONFIRMED
+    if i_enableVP and isValidPrice(currentSweep.sweepPrice) and isValidPrice(currentMSS.breakPrice)
+        initVP(currentSweep.sweepPrice, currentMSS.breakPrice)
+        currentState := SetupState.VP_ACTIVE
+    else
+        // VP disabled, skip to waiting for retest
+        vpData.isReady := true
+        currentState := SetupState.WAITING_FOR_RETEST
+        // Build retest zones
+        bool isBull = setupDirection == TradeDir.LONG_DIR
+        [_zone, _zHi, _zLo] = buildRetestZones(isBull)
+        retestZoneHi := _zHi
+        retestZoneLo := _zLo
+        stateStartBar := bar_index
+
+// ── VP_ACTIVE → accumulate and calc ──────────────────────────────────────────
+if currentState == SetupState.VP_ACTIVE
+    updateVP()
+    // Need minimum bars for meaningful VP (at least 3 bars)
+    if bar_index - stateStartBar >= 3
+        calcVPLevels()
+        calcHVN_LVN()
+        if vpData.isReady
+            currentState := SetupState.WAITING_FOR_RETEST
+            bool isBull = setupDirection == TradeDir.LONG_DIR
+            [_zone2, _zHi2, _zLo2] = buildRetestZones(isBull)
+            retestZoneHi := _zHi2
+            retestZoneLo := _zLo2
+            stateStartBar := bar_index
+    else
+        updateVP()
+
+// ── Continue VP accumulation while waiting ───────────────────────────────────
+if currentState == SetupState.WAITING_FOR_RETEST or currentState == SetupState.RETEST_ACTIVE
+    if i_enableVP and vpData.totalVol > 0
+        updateVP()
+        calcVPLevels()
+
+// ── WAITING_FOR_RETEST → detect retest ───────────────────────────────────────
+if currentState == SetupState.WAITING_FOR_RETEST
+    // Timeout
+    if bar_index - stateStartBar > i_retestTimeout
+        currentState   := SetupState.IDLE
+        setupDirection := TradeDir.NONE_DIR
+    else if isValidPrice(retestZoneHi) and isValidPrice(retestZoneLo)
+        bool isBull = setupDirection == TradeDir.LONG_DIR
+        // Price enters retest zone
+        if isBull
+            if low <= retestZoneHi and close > retestZoneLo
+                retestDetected := true
+                currentState   := SetupState.RETEST_ACTIVE
+        else
+            if high >= retestZoneLo and close < retestZoneHi
+                retestDetected := true
+                currentState   := SetupState.RETEST_ACTIVE
+
+// ── RETEST_ACTIVE → check entry conditions ───────────────────────────────────
+if currentState == SetupState.RETEST_ACTIVE
+    bool isBull = setupDirection == TradeDir.LONG_DIR
+    bool rejected = i_reqRejection ? checkRejection(isBull) : true
+    bool m1Confirmed = check1MRefinement(isBull)
+    int  score = calcScore(isBull)
+
+    bool biasOk = not i_requireHTFBias or (isBull and htfBias == Bias.BULLISH) or (not isBull and htfBias == Bias.BEARISH)
+
+    bool entryAllowed = false
+    if i_strictMode
+        entryAllowed := biasOk and currentSweep.isValid and newMSSDetected == false and rejected and m1Confirmed and inActiveSession and noTradeFiltersPass
+        // In strict mode, also require score meets minimum
+        entryAllowed := entryAllowed and score >= i_minScore
+    else
+        entryAllowed := score >= i_minScore and noTradeFiltersPass and m1Confirmed
+
+    if entryAllowed and rejected
+        currentState := SetupState.ENTRY_CONFIRMED
+    else if bar_index - stateStartBar > i_retestTimeout
+        // Retest expired
+        currentState   := SetupState.IDLE
+        setupDirection := TradeDir.NONE_DIR
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 18 — POSITION SIZING & RISK CALCULATION
+// ════════════════════════════════════════════════════════════════════════════════
+
+var float tradeEntryPrice = na
+var float tradeSLPrice    = na
+var float tradeTP1        = na
+var float tradeTP2        = na
+var float tradeTP3        = na
+var float tradeQty        = na
+var float originalSL      = na
+var int   tradeEntryBar   = na
+
+calcSLPrice(bool bullish) =>
+    float sl = na
+    float buf = isValidPrice(atr5) ? atr5 * i_slBuffer : 0.0
+    if i_slModel == SLModel.STRUCTURAL or i_slModel == SLModel.HYBRID
+        if bullish
+            // SL below the sweep low or retest low
+            float structLevel = na
+            if isValidPrice(currentSweep.sweepPrice)
+                structLevel := currentSweep.sweepPrice
+            if isValidPrice(retestZoneLo) and (na(structLevel) or retestZoneLo < structLevel)
+                structLevel := retestZoneLo
+            if isValidPrice(structLevel)
+                sl := structLevel - buf
+        else
+            float structLevel = na
+            if isValidPrice(currentSweep.sweepPrice)
+                structLevel := currentSweep.sweepPrice
+            if isValidPrice(retestZoneHi) and (na(structLevel) or retestZoneHi > structLevel)
+                structLevel := retestZoneHi
+            if isValidPrice(structLevel)
+                sl := structLevel + buf
+
+    if i_slModel == SLModel.ATR_BASED or (i_slModel == SLModel.HYBRID and na(sl))
+        if isValidPrice(atr5)
+            sl := bullish ? close - atr5 * i_slATRMult : close + atr5 * i_slATRMult
+
+    if i_slModel == SLModel.SWEEP
+        if isValidPrice(currentSweep.sweepPrice)
+            sl := bullish ? currentSweep.sweepPrice - buf : currentSweep.sweepPrice + buf
+
+    // Enforce max SL distance
+    if isValidPrice(sl) and isValidPrice(atr5)
+        float maxDist = atr5 * i_maxSLATR
+        if bullish and close - sl > maxDist
+            sl := close - maxDist
+        else if not bullish and sl - close > maxDist
+            sl := close + maxDist
+    sl
+
+calcTPPrices(bool bullish, float entry, float sl) =>
+    float slDist = math.abs(entry - sl)
+    float t1 = na
+    float t2 = na
+    float t3 = na
+
+    if i_tpModel == TPModel.FIXED_RR or i_tpModel == TPModel.HYBRID_TP
+        t1 := bullish ? entry + slDist * i_tp1RR : entry - slDist * i_tp1RR
+        t2 := bullish ? entry + slDist * i_tp2RR : entry - slDist * i_tp2RR
+        t3 := bullish ? entry + slDist * i_tp3RR : entry - slDist * i_tp3RR
+
+    if i_tpModel == TPModel.LIQUIDITY or i_tpModel == TPModel.HYBRID_TP
+        // Use nearest liquidity level as TP target
+        if array.size(liqLevels) > 0
+            float bestTarget = na
+            for i = 0 to array.size(liqLevels) - 1
+                LiqLevel lvl = array.get(liqLevels, i)
+                if not lvl.isSwept
+                    if bullish and lvl.price > entry and lvl.isBuySide
+                        if na(bestTarget) or lvl.price < bestTarget
+                            bestTarget := lvl.price
+                    else if not bullish and lvl.price < entry and not lvl.isBuySide
+                        if na(bestTarget) or lvl.price > bestTarget
+                            bestTarget := lvl.price
+            if isValidPrice(bestTarget)
+                if i_tpModel == TPModel.LIQUIDITY
+                    t3 := bestTarget
+                    t2 := bullish ? entry + (bestTarget - entry) * 0.66 : entry - (entry - bestTarget) * 0.66
+                    t1 := bullish ? entry + (bestTarget - entry) * 0.4  : entry - (entry - bestTarget) * 0.4
+                else  // HYBRID: use liquidity for TP3 if better
+                    if bullish and isValidPrice(t3) and bestTarget > t3
+                        t3 := bestTarget
+                    else if not bullish and isValidPrice(t3) and bestTarget < t3
+                        t3 := bestTarget
+
+    if i_tpModel == TPModel.SESSION_HL
+        if bullish
+            t1 := isValidPrice(nyHigh) ? nyHigh : entry + slDist * i_tp1RR
+            t3 := isValidPrice(daily_h) ? daily_h : entry + slDist * i_tp3RR
+        else
+            t1 := isValidPrice(nyLow) ? nyLow : entry - slDist * i_tp1RR
+            t3 := isValidPrice(daily_l) ? daily_l : entry - slDist * i_tp3RR
+        t2 := bullish ? entry + (nz(t3, entry) - entry) * 0.5 : entry - (entry - nz(t3, entry)) * 0.5
+
+    if i_tpModel == TPModel.VAH_VAL
+        if bullish and isValidPrice(vpData.vah)
+            t1 := vpData.poc
+            t2 := vpData.vah
+            t3 := isValidPrice(daily_h) ? daily_h : vpData.vah + slDist
+        else if not bullish and isValidPrice(vpData.val_price)
+            t1 := vpData.poc
+            t2 := vpData.val_price
+            t3 := isValidPrice(daily_l) ? daily_l : vpData.val_price - slDist
+
+    // Fallback: ensure all TPs are set
+    if na(t1)
+        t1 := bullish ? entry + slDist * i_tp1RR : entry - slDist * i_tp1RR
+    if na(t2)
+        t2 := bullish ? entry + slDist * i_tp2RR : entry - slDist * i_tp2RR
+    if na(t3)
+        t3 := bullish ? entry + slDist * i_tp3RR : entry - slDist * i_tp3RR
+
+    [t1, t2, t3]
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 19 — ORDER EXECUTION
+// ════════════════════════════════════════════════════════════════════════════════
+
+if currentState == SetupState.ENTRY_CONFIRMED and strategy.opentrades == 0
+    bool isBull = setupDirection == TradeDir.LONG_DIR
+    float entry = close
+    float sl    = calcSLPrice(isBull)
+
+    if isValidPrice(sl)
+        float slDist = math.abs(entry - sl)
+
+        // R:R filter
+        float potentialRR = isValidPrice(atr5) and slDist > 0 ? (slDist * i_tp1RR) / slDist : i_tp1RR
+        if potentialRR >= i_minRR
+
+            // Position sizing
+            float riskCash = capitalBase * i_riskPct / 100.0
+            float lossPerContract = slDist * syminfo.pointvalue
+            float qty = lossPerContract > 0 ? riskCash / lossPerContract : 1.0
+            qty := math.max(qty, syminfo.mintick)  // minimum viable qty
+
+            [t1, t2, t3] = calcTPPrices(isBull, entry, sl)
+
+            // Store trade data
+            tradeEntryPrice := entry
+            tradeSLPrice    := sl
+            originalSL      := sl
+            tradeTP1        := t1
+            tradeTP2        := t2
+            tradeTP3        := t3
+            tradeQty        := qty
+            tradeEntryBar   := bar_index
+
+            // Execute entry
+            string entryId = isBull ? "Long" : "Short"
+            if isBull
+                strategy.entry(entryId, strategy.long, qty = qty)
+            else
+                strategy.entry(entryId, strategy.short, qty = qty)
+
+            // Place exit orders (partial exits)
+            float q1 = qty * i_tp1Pct / 100.0
+            float q2 = qty * i_tp2Pct / 100.0
+            float q3 = qty - q1 - q2
+            q3 := math.max(q3, 0)
+
+            if isBull
+                strategy.exit("TP1", entryId, qty = q1, limit = t1, stop = sl)
+                if q2 > 0
+                    strategy.exit("TP2", entryId, qty = q2, limit = t2, stop = sl)
+                if q3 > 0
+                    strategy.exit("TP3", entryId, qty = q3, limit = t3, stop = sl)
+            else
+                strategy.exit("TP1", entryId, qty = q1, limit = t1, stop = sl)
+                if q2 > 0
+                    strategy.exit("TP2", entryId, qty = q2, limit = t2, stop = sl)
+                if q3 > 0
+                    strategy.exit("TP3", entryId, qty = q3, limit = t3, stop = sl)
+
+            currentState    := SetupState.IN_TRADE
+            dailyTradeCount += 1
+        else
+            // R:R too low, invalidate
+            currentState   := SetupState.IDLE
+            setupDirection := TradeDir.NONE_DIR
+    else
+        currentState   := SetupState.IDLE
+        setupDirection := TradeDir.NONE_DIR
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 20 — TRADE MANAGEMENT
+// ════════════════════════════════════════════════════════════════════════════════
+
+if currentState == SetupState.IN_TRADE and strategy.opentrades > 0
+    bool isBull = setupDirection == TradeDir.LONG_DIR
+    string entryId = isBull ? "Long" : "Short"
+    float currentPnLR = 0.0
+
+    if isValidPrice(tradeEntryPrice) and isValidPrice(originalSL) and math.abs(tradeEntryPrice - originalSL) > 0
+        float riskDist = math.abs(tradeEntryPrice - originalSL)
+        if isBull
+            currentPnLR := (close - tradeEntryPrice) / riskDist
+        else
+            currentPnLR := (tradeEntryPrice - close) / riskDist
+
+    // ── Break-Even ───────────────────────────────────────────────────────────
+    if i_enableBE and currentPnLR >= i_beTriggerR
+        float newSL = tradeEntryPrice
+        if isBull and newSL > tradeSLPrice
+            tradeSLPrice := newSL
+            // Update all remaining exit stops
+            float remainQty = math.abs(strategy.position_size)
+            if remainQty > 0
+                strategy.exit("BE_SL", entryId, qty = remainQty, stop = newSL)
+        else if not isBull and newSL < tradeSLPrice
+            tradeSLPrice := newSL
+            float remainQty = math.abs(strategy.position_size)
+            if remainQty > 0
+                strategy.exit("BE_SL", entryId, qty = remainQty, stop = newSL)
+
+    // ── Trailing Stop ────────────────────────────────────────────────────────
+    if i_enableTrail and currentPnLR >= i_trailStartR and isValidPrice(atr5)
+        float trailDist = atr5 * i_trailATR
+        if isBull
+            float trailSL = high - trailDist
+            if trailSL > tradeSLPrice
+                tradeSLPrice := trailSL
+                float remainQty = math.abs(strategy.position_size)
+                if remainQty > 0
+                    strategy.exit("Trail", entryId, qty = remainQty, stop = trailSL)
+        else
+            float trailSL = low + trailDist
+            if trailSL < tradeSLPrice
+                tradeSLPrice := trailSL
+                float remainQty = math.abs(strategy.position_size)
+                if remainQty > 0
+                    strategy.exit("Trail", entryId, qty = remainQty, stop = trailSL)
+
+    // ── Max Holding Time ─────────────────────────────────────────────────────
+    if isValidPrice(float(tradeEntryBar)) and bar_index - tradeEntryBar >= i_maxHoldBars
+        strategy.close(entryId, comment = "Max Hold Time")
+        currentState := SetupState.COOLDOWN
+        cooldownEnd  := bar_index + i_cooldownBars
+
+    // ── Session End Close ────────────────────────────────────────────────────
+    if i_sessionClose and anySessionEnd
+        strategy.close(entryId, comment = "Session End")
+        currentState := SetupState.COOLDOWN
+        cooldownEnd  := bar_index + i_cooldownBars
+
+// ── Detect trade close → COOLDOWN ────────────────────────────────────────────
+if currentState == SetupState.IN_TRADE and strategy.opentrades == 0
+    currentState := SetupState.COOLDOWN
+    cooldownEnd  := bar_index + i_cooldownBars
+
+// ── COOLDOWN → IDLE ──────────────────────────────────────────────────────────
+if currentState == SetupState.COOLDOWN
+    if bar_index >= cooldownEnd
+        currentState   := SetupState.IDLE
+        setupDirection := TradeDir.NONE_DIR
+        // Reset setup data
+        currentSweep := SweepInfo.new()
+        currentMSS   := MSSInfo.new()
+        currentDisp  := DispInfo.new()
+        vpData       := VPData.new()
+        retestZoneHi := na
+        retestZoneLo := na
+
+// ── Global setup expiration ──────────────────────────────────────────────────
+if currentState != SetupState.IDLE and currentState != SetupState.IN_TRADE and currentState != SetupState.COOLDOWN
+    if bar_index - stateStartBar > i_setupTimeout
+        currentState   := SetupState.IDLE
+        setupDirection := TradeDir.NONE_DIR
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 21 — STATISTICS TRACKING
+// ════════════════════════════════════════════════════════════════════════════════
+
+var TradeStats stats = TradeStats.new()
+
+if ta.change(strategy.closedtrades) > 0
+    int lastIdx = strategy.closedtrades - 1
+    float pnl = strategy.closedtrades.profit(lastIdx)
+    stats.totalTrades += 1
+    if pnl > 0
+        stats.wins       += 1
+        stats.totalProfit += pnl
+        stats.consecWins  += 1
+        stats.consecLosses := 0
+        if stats.consecWins > stats.maxConsecWins
+            stats.maxConsecWins := stats.consecWins
+    else
+        stats.losses     += 1
+        stats.totalLoss  += math.abs(pnl)
+        stats.consecLosses += 1
+        stats.consecWins   := 0
+        if stats.consecLosses > stats.maxConsecLosses
+            stats.maxConsecLosses := stats.consecLosses
+
+    // Session-specific stats
+    if inNYSession
+        stats.nyTrades += 1
+        if pnl > 0
+            stats.nyWins += 1
+    if inLondonSession
+        stats.londonTrades += 1
+        if pnl > 0
+            stats.londonWins += 1
+
+    // Drawdown tracking
+    if strategy.equity > stats.peakEquity
+        stats.peakEquity := strategy.equity
+    float dd = stats.peakEquity > 0 ? (stats.peakEquity - strategy.equity) / stats.peakEquity * 100 : 0.0
+    if dd > stats.maxDrawdown
+        stats.maxDrawdown := dd
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 22 — VISUALIZATION
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── Timeframe Warning ────────────────────────────────────────────────────────
+if i_showTFWarning and timeframe.period != "5" and barstate.islastconfirmedhistory
+    label.new(bar_index, high * 1.001,
+         "⚠ Designed for 5M chart. Current: " + timeframe.period,
+         color = color.new(color.red, 20),
+         textcolor = color.white,
+         style = label.style_label_down,
+         size = size.normal)
+
+// ── HTF Bias Label ───────────────────────────────────────────────────────────
+var label biasLabel = na
+if i_showBias
+    label.delete(biasLabel)
+    color biasColor = switch htfBias
+        Bias.BULLISH => color.new(color.green, 30)
+        Bias.BEARISH => color.new(color.red, 30)
+        => color.new(color.gray, 30)
+    string biasText = "15M: " + str.tostring(htfBias)
+    biasLabel := label.new(bar_index + 3, high,
+         biasText,
+         color = biasColor,
+         textcolor = color.white,
+         style = label.style_label_left,
+         size = size.small)
+
+// ── State Label ──────────────────────────────────────────────────────────────
+var label stateLabel = na
+if i_showState
+    label.delete(stateLabel)
+    color stateColor = switch currentState
+        SetupState.IDLE                   => color.new(color.gray, 50)
+        SetupState.SWEEP_CONFIRMED        => color.new(color.orange, 30)
+        SetupState.WAITING_FOR_MSS        => color.new(color.yellow, 30)
+        SetupState.MSS_CONFIRMED          => color.new(color.blue, 30)
+        SetupState.DISPLACEMENT_CONFIRMED => color.new(color.teal, 30)
+        SetupState.VP_ACTIVE              => color.new(color.purple, 30)
+        SetupState.WAITING_FOR_RETEST     => color.new(color.aqua, 30)
+        SetupState.RETEST_ACTIVE          => color.new(color.lime, 30)
+        SetupState.ENTRY_CONFIRMED        => color.new(color.green, 10)
+        SetupState.IN_TRADE               => color.new(color.blue, 10)
+        SetupState.COOLDOWN               => color.new(color.silver, 30)
+        => color.new(color.gray, 50)
+    stateLabel := label.new(bar_index + 3, low,
+         str.tostring(currentState),
+         color = stateColor,
+         textcolor = color.white,
+         style = label.style_label_left,
+         size = size.tiny)
+
+// ── Liquidity Levels ─────────────────────────────────────────────────────────
+if i_showLiqLevels and barstate.islastconfirmedhistory and array.size(liqLevels) > 0
+    for i = 0 to array.size(liqLevels) - 1
+        LiqLevel lvl = array.get(liqLevels, i)
+        if not lvl.isSwept and isValidPrice(lvl.price) and not na(lvl.barIdx)
+            color liqColor = lvl.isBuySide ? color.new(color.red, 40) : color.new(color.green, 40)
+            line.new(lvl.barIdx, lvl.price, bar_index, lvl.price,
+                 color = liqColor,
+                 style = line.style_dotted,
+                 width = 1)
+            string liqLabel = switch lvl.lvlType
+                LiqType.PDH    => "PDH"
+                LiqType.PDL    => "PDL"
+                LiqType.SESS_H => "SH"
+                LiqType.SESS_L => "SL"
+                LiqType.SWING_H => "SwH"
+                LiqType.SWING_L => "SwL"
+                LiqType.EQ_H    => "EqH"
+                LiqType.EQ_L    => "EqL"
+                => ""
+            label.new(bar_index, lvl.price, liqLabel,
+                 color = color.new(color.black, 100),
+                 textcolor = liqColor,
+                 style = label.style_label_left,
+                 size = size.tiny)
+
+// ── Sweep Markers ────────────────────────────────────────────────────────────
+if i_showSweeps and newSweepDetected and currentSweep.isValid
+    color swpColor = currentSweep.isBullish ? color.new(color.green, 20) : color.new(color.red, 20)
+    string swpText = (currentSweep.isBullish ? "▲ SWEEP " : "▼ SWEEP ") + str.tostring(currentSweep.source)
+    label.new(bar_index, currentSweep.isBullish ? low : high,
+         swpText,
+         color = swpColor,
+         textcolor = color.white,
+         style = currentSweep.isBullish ? label.style_label_up : label.style_label_down,
+         size = size.small)
+
+// ── MSS Markers ──────────────────────────────────────────────────────────────
+if i_showMSS and newMSSDetected
+    color mssColor = currentMSS.isBullish ? color.new(#00E676, 20) : color.new(#FF1744, 20)
+    string mssText = currentMSS.isBullish ? "⬆ MSS" : "⬇ MSS"
+    label.new(bar_index, currentMSS.isBullish ? high : low,
+         mssText,
+         color = mssColor,
+         textcolor = color.white,
+         style = currentMSS.isBullish ? label.style_label_down : label.style_label_up,
+         size = size.small)
+    // Draw broken level line
+    if isValidPrice(currentMSS.brokenLevel) and not na(currentMSS.mssBar)
+        line.new(currentMSS.mssBar - 10, currentMSS.brokenLevel, currentMSS.mssBar, currentMSS.brokenLevel,
+             color = mssColor,
+             style = line.style_dashed,
+             width = 2)
+
+// ── VP Levels ────────────────────────────────────────────────────────────────
+var line pocLine = na
+var line vahLine = na
+var line valLine = na
+
+if i_showVP and vpData.isReady
+    line.delete(pocLine)
+    line.delete(vahLine)
+    line.delete(valLine)
+    if isValidPrice(vpData.poc)
+        pocLine := line.new(bar_index - 20, vpData.poc, bar_index + 5, vpData.poc,
+             color = color.new(color.yellow, 20),
+             style = line.style_solid,
+             width = 2)
+    if isValidPrice(vpData.vah)
+        vahLine := line.new(bar_index - 20, vpData.vah, bar_index + 5, vpData.vah,
+             color = color.new(color.green, 40),
+             style = line.style_dashed,
+             width = 1)
+    if isValidPrice(vpData.val_price)
+        valLine := line.new(bar_index - 20, vpData.val_price, bar_index + 5, vpData.val_price,
+             color = color.new(color.red, 40),
+             style = line.style_dashed,
+             width = 1)
+
+// ── Entry / SL / TP Lines ────────────────────────────────────────────────────
+var line entryLine = na
+var line slLine    = na
+var line tp1Line   = na
+var line tp2Line   = na
+var line tp3Line   = na
+
+if i_showEntryExit and currentState == SetupState.IN_TRADE and strategy.opentrades > 0
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+    line.delete(tp3Line)
+
+    if isValidPrice(tradeEntryPrice) and not na(tradeEntryBar)
+        entryLine := line.new(tradeEntryBar, tradeEntryPrice, bar_index + 3, tradeEntryPrice,
+             color = color.new(color.blue, 20), width = 2)
+    if isValidPrice(tradeSLPrice) and not na(tradeEntryBar)
+        slLine := line.new(tradeEntryBar, tradeSLPrice, bar_index + 3, tradeSLPrice,
+             color = color.new(color.red, 20), style = line.style_dotted, width = 2)
+    if isValidPrice(tradeTP1) and not na(tradeEntryBar)
+        tp1Line := line.new(tradeEntryBar, tradeTP1, bar_index + 3, tradeTP1,
+             color = color.new(color.green, 30), style = line.style_dashed, width = 1)
+    if isValidPrice(tradeTP2) and not na(tradeEntryBar)
+        tp2Line := line.new(tradeEntryBar, tradeTP2, bar_index + 3, tradeTP2,
+             color = color.new(color.green, 40), style = line.style_dashed, width = 1)
+    if isValidPrice(tradeTP3) and not na(tradeEntryBar)
+        tp3Line := line.new(tradeEntryBar, tradeTP3, bar_index + 3, tradeTP3,
+             color = color.new(color.green, 50), style = line.style_dashed, width = 1)
+else if currentState != SetupState.IN_TRADE
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+    line.delete(tp3Line)
+
+// ── Session Boundaries ───────────────────────────────────────────────────────
+if i_showSessions
+    if nySessionStart
+        line.new(bar_index, high * 1.002, bar_index, low * 0.998,
+             color = color.new(color.blue, 60),
+             style = line.style_solid,
+             width = 1)
+    if londonSessionStart
+        line.new(bar_index, high * 1.002, bar_index, low * 0.998,
+             color = color.new(color.purple, 60),
+             style = line.style_solid,
+             width = 1)
+
+// ── Retest Zone Box ──────────────────────────────────────────────────────────
+var box retestBox = na
+if currentState == SetupState.WAITING_FOR_RETEST or currentState == SetupState.RETEST_ACTIVE
+    box.delete(retestBox)
+    if isValidPrice(retestZoneHi) and isValidPrice(retestZoneLo)
+        color retColor = setupDirection == TradeDir.LONG_DIR ? color.new(color.green, 85) : color.new(color.red, 85)
+        retestBox := box.new(bar_index - 5, retestZoneHi, bar_index + 5, retestZoneLo,
+             border_color = retColor,
+             bgcolor = retColor)
+else
+    box.delete(retestBox)
+
+// ── Dashboard Table ──────────────────────────────────────────────────────────
+var table dashboard = table.new(position.top_right, 2, 16,
+     bgcolor = color.new(#1a1a2e, 10),
+     border_color = color.new(#16213e, 0),
+     border_width = 1,
+     frame_color = color.new(#0f3460, 0),
+     frame_width = 2)
+
+if i_showDashboard and barstate.islastconfirmedhistory
+    // Header
+    table.cell(dashboard, 0, 0, "XAUUSD LMS-VP", text_color = color.new(#e94560, 0), text_size = size.small, bgcolor = color.new(#16213e, 10))
+    table.cell(dashboard, 1, 0, "v1.0", text_color = color.new(color.silver, 0), text_size = size.small, bgcolor = color.new(#16213e, 10))
+
+    // State
+    table.cell(dashboard, 0, 1, "State", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 1, str.tostring(currentState), text_color = color.yellow, text_size = size.tiny)
+
+    // Bias
+    table.cell(dashboard, 0, 2, "15M Bias", text_color = color.white, text_size = size.tiny)
+    color biasC = htfBias == Bias.BULLISH ? color.green : htfBias == Bias.BEARISH ? color.red : color.gray
+    table.cell(dashboard, 1, 2, str.tostring(htfBias), text_color = biasC, text_size = size.tiny)
+
+    // Session
+    string sessText = inNYSession ? "NY" : inLondonSession ? "London" : inAsiaSession ? "Asia" : "Off"
+    table.cell(dashboard, 0, 3, "Session", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 3, sessText, text_color = inActiveSession ? color.green : color.red, text_size = size.tiny)
+
+    // VP Levels
+    table.cell(dashboard, 0, 4, "POC", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 4, isValidPrice(vpData.poc) ? str.tostring(vpData.poc, "#.##") : "—", text_color = color.yellow, text_size = size.tiny)
+    table.cell(dashboard, 0, 5, "VAH", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 5, isValidPrice(vpData.vah) ? str.tostring(vpData.vah, "#.##") : "—", text_color = color.green, text_size = size.tiny)
+    table.cell(dashboard, 0, 6, "VAL", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 6, isValidPrice(vpData.val_price) ? str.tostring(vpData.val_price, "#.##") : "—", text_color = color.red, text_size = size.tiny)
+
+    // Trade Stats
+    table.cell(dashboard, 0, 7, "─── Stats ───", text_color = color.silver, text_size = size.tiny, bgcolor = color.new(#16213e, 10))
+    table.cell(dashboard, 1, 7, "", bgcolor = color.new(#16213e, 10))
+
+    float winRate = stats.totalTrades > 0 ? stats.wins / stats.totalTrades * 100 : 0.0
+    float pf = stats.totalLoss > 0 ? stats.totalProfit / stats.totalLoss : 0.0
+    float avgWin = stats.wins > 0 ? stats.totalProfit / stats.wins : 0.0
+    float avgLoss = stats.losses > 0 ? stats.totalLoss / stats.losses : 0.0
+    float expectancy = stats.totalTrades > 0 ? (stats.totalProfit - stats.totalLoss) / stats.totalTrades : 0.0
+
+    table.cell(dashboard, 0, 8,  "Trades", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 8,  str.tostring(stats.totalTrades), text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 0, 9,  "Win Rate", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 9,  str.tostring(winRate, "#.#") + "%", text_color = winRate >= 50 ? color.green : color.red, text_size = size.tiny)
+    table.cell(dashboard, 0, 10, "Profit Factor", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 10, str.tostring(pf, "#.##"), text_color = pf >= 1 ? color.green : color.red, text_size = size.tiny)
+    table.cell(dashboard, 0, 11, "Expectancy", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 11, str.tostring(expectancy, "#.##"), text_color = expectancy >= 0 ? color.green : color.red, text_size = size.tiny)
+    table.cell(dashboard, 0, 12, "Max DD", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 12, str.tostring(stats.maxDrawdown, "#.#") + "%", text_color = color.orange, text_size = size.tiny)
+    table.cell(dashboard, 0, 13, "Max Consec W/L", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 13, str.tostring(stats.maxConsecWins) + " / " + str.tostring(stats.maxConsecLosses), text_color = color.white, text_size = size.tiny)
+
+    // Session breakdown
+    float nyWR = stats.nyTrades > 0 ? stats.nyWins / stats.nyTrades * 100 : 0.0
+    float lonWR = stats.londonTrades > 0 ? stats.londonWins / stats.londonTrades * 100 : 0.0
+    table.cell(dashboard, 0, 14, "NY Trades", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 14, str.tostring(stats.nyTrades) + " (" + str.tostring(nyWR, "#.#") + "%)", text_color = color.aqua, text_size = size.tiny)
+    table.cell(dashboard, 0, 15, "LON Trades", text_color = color.white, text_size = size.tiny)
+    table.cell(dashboard, 1, 15, str.tostring(stats.londonTrades) + " (" + str.tostring(lonWR, "#.#") + "%)", text_color = color.purple, text_size = size.tiny)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 23 — ALERT SYSTEM
+// ════════════════════════════════════════════════════════════════════════════════
+
+// Helper to build structured alert JSON
+buildAlertMsg(string event, string dir, string extra) =>
+    string msg = '{"event":"' + event + '",'
+    msg += '"symbol":"' + syminfo.ticker + '",'
+    msg += '"tf":"' + timeframe.period + '",'
+    msg += '"dir":"' + dir + '",'
+    msg += '"price":' + str.tostring(close) + ','
+    msg += '"time":"' + str.tostring(time) + '",'
+    msg += '"bias":"' + str.tostring(htfBias) + '",'
+    msg += '"state":"' + str.tostring(currentState) + '"'
+    if str.length(extra) > 0
+        msg += ',' + extra
+    msg += '}'
+    msg
+
+// ── Sweep Alert ──────────────────────────────────────────────────────────────
+if i_alertSweep and newSweepDetected and currentSweep.isValid
+    string dir = currentSweep.isBullish ? "LONG" : "SHORT"
+    string extra = '"sweep_price":' + str.tostring(currentSweep.sweepPrice) + ',"source":"' + str.tostring(currentSweep.source) + '","atr_norm":' + str.tostring(currentSweep.atrNormSize, "#.##")
+    alert(buildAlertMsg("LIQUIDITY_SWEEP", dir, extra), alert.freq_once_per_bar_close)
+
+// ── MSS Alert ────────────────────────────────────────────────────────────────
+if i_alertMSS and newMSSDetected
+    string dir = currentMSS.isBullish ? "LONG" : "SHORT"
+    string extra = '"break_price":' + str.tostring(currentMSS.breakPrice) + ',"broken_level":' + str.tostring(currentMSS.brokenLevel) + ',"bars_from_sweep":' + str.tostring(currentMSS.barsFromSweep)
+    alert(buildAlertMsg("MSS_DETECTED", dir, extra), alert.freq_once_per_bar_close)
+
+// ── Displacement Alert ───────────────────────────────────────────────────────
+if i_alertDisp and newDispDetected and currentDisp.isValid
+    string dir = setupDirection == TradeDir.LONG_DIR ? "LONG" : "SHORT"
+    string extra = '"strength":' + str.tostring(currentDisp.strength, "#.##") + ',"body_ratio":' + str.tostring(currentDisp.bodyRatio, "#.##")
+    alert(buildAlertMsg("DISPLACEMENT", dir, extra), alert.freq_once_per_bar_close)
+
+// ── Retest Alert ─────────────────────────────────────────────────────────────
+if i_alertRetest and retestDetected
+    string dir = setupDirection == TradeDir.LONG_DIR ? "LONG" : "SHORT"
+    string extra = '"zone_hi":' + str.tostring(retestZoneHi) + ',"zone_lo":' + str.tostring(retestZoneLo)
+    alert(buildAlertMsg("RETEST_DETECTED", dir, extra), alert.freq_once_per_bar_close)
+
+// ── Entry Alert ──────────────────────────────────────────────────────────────
+if i_alertEntry and currentState == SetupState.IN_TRADE and prevState == SetupState.ENTRY_CONFIRMED
+    string dir = setupDirection == TradeDir.LONG_DIR ? "LONG" : "SHORT"
+    float rr = isValidPrice(tradeEntryPrice) and isValidPrice(tradeSLPrice) and isValidPrice(tradeTP1) ? math.abs(tradeTP1 - tradeEntryPrice) / math.abs(tradeEntryPrice - tradeSLPrice) : 0.0
+    string extra = '"entry":' + str.tostring(tradeEntryPrice) + ',"sl":' + str.tostring(tradeSLPrice) + ',"tp1":' + str.tostring(tradeTP1) + ',"tp2":' + str.tostring(tradeTP2) + ',"tp3":' + str.tostring(tradeTP3) + ',"rr":' + str.tostring(rr, "#.##")
+    if vpData.isReady
+        extra += ',"poc":' + str.tostring(vpData.poc) + ',"vah":' + str.tostring(vpData.vah) + ',"val":' + str.tostring(vpData.val_price)
+    alert(buildAlertMsg("ENTRY_SIGNAL", dir, extra), alert.freq_once_per_bar_close)
+
+// ── Setup Invalidated Alert ──────────────────────────────────────────────────
+if i_alertInvalid and currentState == SetupState.IDLE and prevState != SetupState.IDLE and prevState != SetupState.COOLDOWN
+    alert(buildAlertMsg("SETUP_INVALIDATED", "NONE", '"prev_state":"' + str.tostring(prevState) + '"'), alert.freq_once_per_bar_close)
+
+// ── Exit Alert ───────────────────────────────────────────────────────────────
+if i_alertExit and currentState == SetupState.COOLDOWN and prevState == SetupState.IN_TRADE
+    float closedPnL = strategy.closedtrades > 0 ? strategy.closedtrades.profit(strategy.closedtrades - 1) : 0.0
+    string dir = setupDirection == TradeDir.LONG_DIR ? "LONG" : "SHORT"
+    string extra = '"pnl":' + str.tostring(closedPnL, "#.##")
+    alert(buildAlertMsg("TRADE_EXIT", dir, extra), alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 24 — BACKGROUND COLORING & PLOTS
+// ════════════════════════════════════════════════════════════════════════════════
+
+// Session background
+bgcolor(i_showSessions and inNYSession     ? color.new(color.blue, 95) : na, title = "NY Session")
+bgcolor(i_showSessions and inLondonSession ? color.new(color.purple, 95) : na, title = "London Session")
+bgcolor(i_showSessions and inAsiaSession   ? color.new(color.orange, 95) : na, title = "Asia Session")
+
+// Plot VP levels for strategy tester / external indicators
+plot(vpData.isReady ? vpData.poc : na,       "POC", color.new(color.yellow, 30), 1, plot.style_circles,  display = display.none)
+plot(vpData.isReady ? vpData.vah : na,       "VAH", color.new(color.green, 50),  1, plot.style_circles,  display = display.none)
+plot(vpData.isReady ? vpData.val_price : na, "VAL", color.new(color.red, 50),    1, plot.style_circles,  display = display.none)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// END OF STRATEGY
+// ════════════════════════════════════════════════════════════════════════════════
