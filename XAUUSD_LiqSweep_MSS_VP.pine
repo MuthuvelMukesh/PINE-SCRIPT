@@ -371,26 +371,26 @@ float atr5 = ta.atr(i_atrLen)
 // ════════════════════════════════════════════════════════════════════════════════
 
 // Check if float value is valid (not na and positive where expected)
-isValidPrice(float p) => not na(p) and p > 0
+isValidPrice(p) => not na(p) and p > 0
 
 // Calculate candle body size
-bodySize(float o, float c) => math.abs(c - o)
+bodySize(o, c) => math.abs(c - o)
 
 // Calculate candle range
-candleRange(float h, float l) => h - l
+candleRange(h, l) => h - l
 
 // Check if candle is bullish
-isBullish(float o, float c) => c > o
+isBullish(o, c) => c > o
 
 // Check if candle is bearish
-isBearish(float o, float c) => c < o
+isBearish(o, c) => c < o
 
 // Wick ratio (lower wick for bullish sweep, upper for bearish)
-lowerWickRatio(float o, float c, float h, float l) =>
+lowerWickRatio(o, c, h, l) =>
     float rng = candleRange(h, l)
     rng > 0 ? (math.min(o, c) - l) / rng : 0.0
 
-upperWickRatio(float o, float c, float h, float l) =>
+upperWickRatio(o, c, h, l) =>
     float rng = candleRange(h, l)
     rng > 0 ? (h - math.max(o, c)) / rng : 0.0
 
@@ -558,7 +558,7 @@ float liq_pivL = ta.pivotlow(low,   i_liqSwingLen, i_liqSwingLen)
 var array<LiqLevel> liqLevels = array.new<LiqLevel>(0)
 
 // Helper to add or update a liquidity level
-addLiqLevel(float price, LiqType lt, bool buySide) =>
+addLiqLevel(price, lt, buySide) =>
     if isValidPrice(price) and isValidPrice(atr5)
         // Check for duplicates (within tolerance)
         bool exists = false
@@ -742,7 +742,7 @@ var bool     newDispDetected = false
 newDispDetected := false
 
 // Displacement is checked when MSS is detected (on the MSS candle)
-checkDisplacement(bool bullish) =>
+checkDisplacement(bullish) =>
     float body = bodySize(open, close)
     float rng  = candleRange(high, low)
     float bRatio = rng > 0 ? body / rng : 0.0
@@ -765,7 +765,7 @@ var VPData vpData = VPData.new()
 var bool   vpNeedsInit = false
 
 // Initialize VP range when entering VP_ACTIVE state
-initVP(float priceA, float priceB) =>
+initVP(priceA, priceB) =>
     float hi = math.max(priceA, priceB)
     float lo = math.min(priceA, priceB)
     float rangeSize = hi - lo
@@ -850,7 +850,7 @@ calcVPLevels() =>
     true
 
 // ── Value Location Classification ────────────────────────────────────────────
-classifyValueLocation(float price) =>
+classifyValueLocation(price) =>
     ValueLoc result = ValueLoc.UNKNOWN_LOC
     if vpData.isReady and isValidPrice(vpData.poc) and isValidPrice(vpData.vah) and isValidPrice(vpData.val_price) and isValidPrice(atr5)
         float pocProx = atr5 * i_pocProxATR
@@ -902,7 +902,7 @@ var float retestZoneHi = na
 var float retestZoneLo = na
 
 // Build retest zones based on current setup
-buildRetestZones(bool bullish) =>
+buildRetestZones(bullish) =>
     float zoneW = isValidPrice(atr5) ? atr5 * i_retestZoneATR : 1.0
     float bestZone = na
     float bestZoneHi = na
@@ -946,7 +946,7 @@ buildRetestZones(bool bullish) =>
     [bestZone, bestZoneHi, bestZoneLo]
 
 // Check for rejection candle at retest zone
-checkRejection(bool bullish) =>
+checkRejection(bullish) =>
     bool rejected = false
     if bullish
         // Bullish rejection: wick into zone from above, close above zone
@@ -965,7 +965,7 @@ checkRejection(bool bullish) =>
 // SECTION 14 — ENTRY SCORING SYSTEM
 // ════════════════════════════════════════════════════════════════════════════════
 
-calcScore(bool bullish) =>
+calcScore(bullish) =>
     int s = 0
     // 1. HTF Bias alignment
     if (bullish and htfBias == Bias.BULLISH) or (not bullish and htfBias == Bias.BEARISH)
@@ -1005,7 +1005,7 @@ calcScore(bool bullish) =>
 
 // 1M refinement: only used after a valid 5M setup exists
 // Checks for micro-sweep + micro-MSS within the 1M data arrays
-check1MRefinement(bool bullish) =>
+check1MRefinement(bullish) =>
     bool confirmed = false
     if not i_enable1M
         confirmed := true  // Skip 1M, auto-confirm
@@ -1269,7 +1269,7 @@ var float tradeQty        = na
 var float originalSL      = na
 var int   tradeEntryBar   = na
 
-calcSLPrice(bool bullish) =>
+calcSLPrice(bullish) =>
     float sl = na
     float buf = isValidPrice(atr5) ? atr5 * i_slBuffer : 0.0
     if i_slModel == SLModel.STRUCTURAL or i_slModel == SLModel.HYBRID
@@ -1308,7 +1308,7 @@ calcSLPrice(bool bullish) =>
             sl := close + maxDist
     sl
 
-calcTPPrices(bool bullish, float entry, float sl) =>
+calcTPPrices(bullish, entry, sl) =>
     float slDist = math.abs(entry - sl)
     float t1 = na
     float t2 = na
@@ -1833,7 +1833,7 @@ if i_showDashboard and barstate.islastconfirmedhistory
 // ════════════════════════════════════════════════════════════════════════════════
 
 // Helper to build structured alert JSON
-buildAlertMsg(string event, string dir, string extra) =>
+buildAlertMsg(event, dir, extra) =>
     string msg = '{"event":"' + event + '",'
     msg += '"symbol":"' + syminfo.ticker + '",'
     msg += '"tf":"' + timeframe.period + '",'
