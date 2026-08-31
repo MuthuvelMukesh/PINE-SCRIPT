@@ -130,6 +130,7 @@ type VPData
     float   val_price    = na
     float   rangeHigh    = na
     float   rangeLow     = na
+    float   bucketSize   = 0.0
     float   totalVol     = 0.0
     bool    isReady      = false
 
@@ -762,7 +763,6 @@ checkDisplacement(bool bullish) =>
 var array<float> vpBuckets = array.new_float(i_vpBuckets, 0.0)
 var VPData vpData = VPData.new()
 var bool   vpNeedsInit = false
-var float  vpBucketSize = 0.0
 
 // Initialize VP range when entering VP_ACTIVE state
 initVP(float priceA, float priceB) =>
@@ -773,24 +773,24 @@ initVP(float priceA, float priceB) =>
     float rHi = hi + buf
     float rLo = lo - buf
     if rHi - rLo > 0
-        vpData.rangeHigh := rHi
-        vpData.rangeLow  := rLo
-        vpData.totalVol  := 0.0
-        vpData.isReady   := false
+        vpData.rangeHigh  := rHi
+        vpData.rangeLow   := rLo
+        vpData.totalVol   := 0.0
+        vpData.isReady    := false
+        vpData.bucketSize := (rHi - rLo) / i_vpBuckets
         array.fill(vpBuckets, 0.0)
-        vpBucketSize := (rHi - rLo) / i_vpBuckets
-    vpBucketSize
+    vpData.bucketSize
 
 // Add volume data to VP buckets for current bar
 updateVP() =>
-    if vpData.rangeHigh > vpData.rangeLow and vpBucketSize > 0
+    if vpData.rangeHigh > vpData.rangeLow and vpData.bucketSize > 0
         // Use 1M LTF data if available for better resolution
         if array.size(ltf_closes) > 0 and array.size(ltf_volumes) > 0
             for i = 0 to array.size(ltf_closes) - 1
                 float prc = array.get(ltf_closes, i)
                 float vol = array.get(ltf_volumes, i)
                 if isValidPrice(prc) and isValidPrice(vol) and vol > 0
-                    int bucket = int(math.floor((prc - vpData.rangeLow) / vpBucketSize))
+                    int bucket = int(math.floor((prc - vpData.rangeLow) / vpData.bucketSize))
                     bucket := math.max(0, math.min(bucket, i_vpBuckets - 1))
                     array.set(vpBuckets, bucket, array.get(vpBuckets, bucket) + vol)
                     vpData.totalVol += vol
@@ -798,8 +798,8 @@ updateVP() =>
             // Fallback: distribute bar volume across its range
             float barLo = math.max(low, vpData.rangeLow)
             float barHi = math.min(high, vpData.rangeHigh)
-            int lowBucket  = math.max(0, int(math.floor((barLo - vpData.rangeLow) / vpBucketSize)))
-            int highBucket = math.min(i_vpBuckets - 1, int(math.floor((barHi - vpData.rangeLow) / vpBucketSize)))
+            int lowBucket  = math.max(0, int(math.floor((barLo - vpData.rangeLow) / vpData.bucketSize)))
+            int highBucket = math.min(i_vpBuckets - 1, int(math.floor((barHi - vpData.rangeLow) / vpData.bucketSize)))
             int numBuckets = highBucket - lowBucket + 1
             if numBuckets > 0
                 float volPer = volume / numBuckets
@@ -810,7 +810,7 @@ updateVP() =>
 
 // Calculate POC, VAH, VAL from bucket data
 calcVPLevels() =>
-    if vpData.totalVol > 0 and vpBucketSize > 0
+    if vpData.totalVol > 0 and vpData.bucketSize > 0
         // Find POC (highest volume bucket)
         int pocBucket = 0
         float maxVol = 0.0
@@ -820,7 +820,7 @@ calcVPLevels() =>
                 maxVol := bv
                 pocBucket := i
 
-        vpData.poc := vpData.rangeLow + (pocBucket + 0.5) * vpBucketSize
+        vpData.poc := vpData.rangeLow + (pocBucket + 0.5) * vpData.bucketSize
 
         // Calculate Value Area (expand from POC until VA% reached)
         float vaTarget = vpData.totalVol * i_vpVAPct / 100.0
@@ -844,8 +844,8 @@ calcVPLevels() =>
             else
                 break
 
-        vpData.vah       := vpData.rangeLow + (vaHigh + 1) * vpBucketSize
-        vpData.val_price := vpData.rangeLow + vaLow * vpBucketSize
+        vpData.vah       := vpData.rangeLow + (vaHigh + 1) * vpData.bucketSize
+        vpData.val_price := vpData.rangeLow + vaLow * vpData.bucketSize
         vpData.isReady   := true
     true
 
@@ -875,15 +875,15 @@ var array<float> lvnPrices = array.new_float(0)
 calcHVN_LVN() =>
     array.clear(hvnPrices)
     array.clear(lvnPrices)
-    if vpData.totalVol > 0 and vpBucketSize > 0
+    if vpData.totalVol > 0 and vpData.bucketSize > 0
         float avgVol = vpData.totalVol / i_vpBuckets
         float hvnThresh = avgVol * i_hvnMult
         float lvnThresh = avgVol * i_lvnMult
         // Find POC bucket to exclude
-        int pocB = isValidPrice(vpData.poc) ? int(math.floor((vpData.poc - vpData.rangeLow) / vpBucketSize)) : -1
+        int pocB = isValidPrice(vpData.poc) ? int(math.floor((vpData.poc - vpData.rangeLow) / vpData.bucketSize)) : -1
         for i = 0 to i_vpBuckets - 1
             float bv = array.get(vpBuckets, i)
-            float bp = vpData.rangeLow + (i + 0.5) * vpBucketSize
+            float bp = vpData.rangeLow + (i + 0.5) * vpData.bucketSize
             if bv >= hvnThresh and i != pocB
                 if array.size(hvnPrices) < 5
                     array.push(hvnPrices, bp)
